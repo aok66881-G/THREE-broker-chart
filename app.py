@@ -58,7 +58,6 @@ st.markdown(
             border-radius: 4px;
             margin-bottom: 12px;
             font-size: 14px;
-            line-height: 1.6;
             color: #E8EAED;
         }
         .scan-table-wrap {
@@ -139,17 +138,9 @@ st.markdown(
             font-weight: 700;
             font-size: 12px;
         }
-        .sub-days {
-            color: #9AA0A6;
-            font-size: 11.5px;
-            font-weight: 400;
-            margin-left: 3px;
-        }
         .num-up { color: #FF5252; font-weight: 700; }
         .num-dn { color: #00E676; font-weight: 700; }
         .num-eq { color: #CFD8DC; }
-        .amt-up { color: #FF8A80; font-weight: 700; }
-        .amt-dn { color: #69F0AE; font-weight: 700; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -169,30 +160,9 @@ PRESET_BROKERS = {
     "富邦": "9600",
 }
 
-STREAK_SOURCES = {
+SCAN_SOURCES = {
     "全市場整體外資（三大法人）": ("insti", "foreign"),
     "全市場投信（三大法人）": ("insti", "trust"),
-    "外資＋投信同步（土洋同向，皆不為0）": ("insti", "both"),
-    "特定分點：台灣摩根士丹利（大摩）": ("broker", "1470"),
-    "特定分點：美商高盛（高盛）": ("broker", "1480"),
-    "特定分點：新加坡商瑞銀": ("broker", "1650"),
-    "特定分點：摩根大通（小摩）": ("broker", "8440"),
-}
-
-PERIOD_BUY_SOURCES = {
-    "外資＋投信買超（近N日都有佈局，投信必>0）": ("insti", "both"),
-    "全市場整體外資（三大法人）": ("insti", "foreign"),
-    "全市場投信（三大法人，投信必>0）": ("insti", "trust"),
-    "特定分點：台灣摩根士丹利（大摩）": ("broker", "1470"),
-    "特定分點：美商高盛（高盛）": ("broker", "1480"),
-    "特定分點：新加坡商瑞銀": ("broker", "1650"),
-    "特定分點：摩根大通（小摩）": ("broker", "8440"),
-}
-
-PERIOD_SELL_SOURCES = {
-    "外資＋投信賣超（近N日都有賣出，投信必<0）": ("insti", "both"),
-    "全市場整體外資（三大法人）": ("insti", "foreign"),
-    "全市場投信（三大法人，投信必<0）": ("insti", "trust"),
     "特定分點：台灣摩根士丹利（大摩）": ("broker", "1470"),
     "特定分點：美商高盛（高盛）": ("broker", "1480"),
     "特定分點：新加坡商瑞銀": ("broker", "1650"),
@@ -254,19 +224,9 @@ def safe_int(val) -> int:
     return int(round(f)) if f is not None else 0
 
 
-def format_twd_amount(amount_twd: float | None) -> str:
-    """將新台幣金額轉為易讀格式（億 / 萬）。"""
-    if amount_twd is None or pd.isna(amount_twd):
-        return "--"
-    abs_v = abs(amount_twd)
-    if abs_v >= 1e8:
-        return f"{amount_twd / 1e8:+,.2f} 億"
-    return f"{amount_twd / 1e4:+,.0f} 萬"
-
-
 @st.cache_data(ttl=14400, show_spinner=False)
 def fetch_tw_stock_directory() -> dict[str, dict]:
-    """一次取得全上市、上櫃股票中文名稱、市場別、最新收盤價、漲跌幅與日成交量（張）。"""
+    """一次取得全上市、上櫃股票中文名稱、市場別與最新收盤價／漲跌幅。"""
     directory: dict[str, dict] = {}
 
     # 1. 上市 TWSE OpenAPI
@@ -283,7 +243,6 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
                     continue
                 close_v = safe_float(item.get("ClosingPrice"))
                 chg_v = safe_float(item.get("Change"))
-                vol_shares = safe_float(item.get("TradeVolume"))
                 chg_pct = None
                 if close_v is not None and chg_v is not None and (close_v - chg_v) > 0:
                     chg_pct = (chg_v / (close_v - chg_v)) * 100
@@ -297,8 +256,7 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
                     "close": close_v,
                     "change": chg_v,
                     "change_pct": chg_pct,
-                    "volume": vol_shares,
-                    "vol_lots": int(round(vol_shares / 1000.0)) if vol_shares is not None else None,
+                    "volume": safe_float(item.get("TradeVolume")),
                 }
     except Exception:
         pass
@@ -317,7 +275,6 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
                     continue
                 close_v = safe_float(item.get("Close"))
                 chg_v = safe_float(item.get("Change"))
-                vol_shares = safe_float(item.get("TradingShares"))
                 chg_pct = None
                 if close_v is not None and chg_v is not None and (close_v - chg_v) > 0:
                     chg_pct = (chg_v / (close_v - chg_v)) * 100
@@ -331,56 +288,12 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
                     "close": close_v,
                     "change": chg_v,
                     "change_pct": chg_pct,
-                    "volume": vol_shares,
-                    "vol_lots": int(round(vol_shares / 1000.0)) if vol_shares is not None else None,
+                    "volume": safe_float(item.get("TradingShares")),
                 }
     except Exception:
         pass
 
     return directory
-
-
-@st.cache_data(ttl=7200, show_spinner=False)
-def get_recent_trading_dates(max_days: int = 55) -> list[date]:
-    """取得最近台股實際交易日清單（由新到舊），自動避開假日並補齊最新收盤日。"""
-    trading_dates: set[date] = set()
-    today = date.today()
-    fetch_start = today - timedelta(days=110)
-    fetch_end = today + timedelta(days=2)
-
-    for ticker in ("^TWII", "2330.TW"):
-        try:
-            hist = yf.Ticker(ticker).history(
-                start=fetch_start.strftime("%Y-%m-%d"),
-                end=fetch_end.strftime("%Y-%m-%d"),
-            )
-            if not hist.empty:
-                for ts in hist.index:
-                    trading_dates.add(pd.Timestamp(ts).tz_localize(None).date())
-                break
-        except Exception:
-            continue
-
-    directory = fetch_tw_stock_directory()
-    sample_info = directory.get("2330") or (next(iter(directory.values())) if directory else None)
-    if sample_info and sample_info.get("date_str"):
-        try:
-            latest_d = pd.Timestamp(sample_info["date_str"]).date()
-            if latest_d <= today:
-                trading_dates.add(latest_d)
-        except Exception:
-            pass
-
-    if today.weekday() < 5:
-        trading_dates.add(today)
-
-    if len(trading_dates) < max_days:
-        for offset in range(0, max_days * 2):
-            d = today - timedelta(days=offset)
-            if d.weekday() < 5:
-                trading_dates.add(d)
-
-    return sorted(trading_dates, reverse=True)[:max_days]
 
 
 # =====================================================================
@@ -1056,9 +969,10 @@ document.addEventListener("mouseup", () => {{ isDragging = false; }});
 
 
 # =====================================================================
-# 分頁 B：籌碼選股（全市場三大法人單日快取 ＋ 特定外資分點區間/逐日排行）
+# 分頁 B：連買連賣選股（全市場三大法人 ＋ 特定外資分點排行）
 # =====================================================================
 def fetch_twse_t86_single(d: date) -> dict[str, dict]:
+    """抓取指定日期上市三大法人買賣超日報（回傳張數）。"""
     url = f"https://www.twse.com.tw/rwd/zh/fund/T86?date={d.strftime('%Y%m%d')}&selectType=ALLBUT0999&response=json"
     result: dict[str, dict] = {}
     try:
@@ -1100,8 +1014,10 @@ def fetch_twse_t86_single(d: date) -> dict[str, dict]:
 
 
 def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
+    """抓取指定日期上櫃三大法人買賣超明細（相容新版與舊版 API，回傳張數）。"""
     result: dict[str, dict] = {}
 
+    # 1. 新版 TPEx Open API
     try:
         url_new = (
             "https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade"
@@ -1150,6 +1066,7 @@ def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
     except Exception:
         pass
 
+    # 2. 舊版 TPEx API 備援
     try:
         roc_d = f"{d.year - 1911}/{d.month:02d}/{d.day:02d}"
         url_old = (
@@ -1180,52 +1097,42 @@ def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
     return result
 
 
-@st.cache_data(ttl=14400, show_spinner=False)
-def fetch_insti_day_cached(d_iso: str) -> dict[str, dict]:
-    """單日上市＋上櫃三大法人快取；僅在快取未命中時向官方抓取並適度間隔。"""
-    d = date.fromisoformat(d_iso)
-    with ThreadPoolExecutor(max_workers=2) as ex:
-        f_twse = ex.submit(fetch_twse_t86_single, d)
-        f_tpex = ex.submit(fetch_tpex_insti_single, d)
-        twse_map = f_twse.result()
-        tpex_map = f_tpex.result()
-
-    merged: dict[str, dict] = {}
-    merged.update(twse_map)
-    merged.update(tpex_map)
-    time.sleep(0.22)
-    return merged
-
-
-def load_insti_history(target_days: int) -> tuple[list[str], dict[str, dict[str, dict]]]:
-    """依目標交易日數（5 / 10 / 20 / 40 日）載入三大法人資料並顯示即時進度條。"""
-    candidate_dates = get_recent_trading_dates(max_days=target_days + 12)
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_insti_history(target_days: int = 10) -> tuple[list[str], dict[str, dict[str, dict]]]:
+    """往回抓取最近 target_days 個有效交易日的全市場上市＋上櫃三大法人資料。"""
     valid_dates: list[str] = []
     history: dict[str, dict[str, dict]] = {}
+    today = date.today()
 
-    progress_bar = st.progress(0.0, text=f"正在載入近 {target_days} 個交易日三大法人資料...")
-    try:
-        for d in candidate_dates:
-            if len(valid_dates) >= target_days:
-                break
-            day_map = fetch_insti_day_cached(d.isoformat())
-            if day_map:
-                d_str = d.strftime("%Y/%m/%d")
-                valid_dates.append(d_str)
-                history[d_str] = day_map
-                ratio = min(len(valid_dates) / target_days, 1.0)
-                progress_bar.progress(
-                    ratio,
-                    text=f"正在載入全市場三大法人：{len(valid_dates)} / {target_days} 個交易日（最新至 {valid_dates[0]}）",
-                )
-    finally:
-        progress_bar.empty()
+    for offset in range(0, 32):
+        if len(valid_dates) >= target_days:
+            break
+        d = today - timedelta(days=offset)
+        if d.weekday() >= 5:
+            continue
+
+        # 上市與上櫃屬不同網域，可同時抓以縮短一半等待時間
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_twse = ex.submit(fetch_twse_t86_single, d)
+            f_tpex = ex.submit(fetch_tpex_insti_single, d)
+            twse_map = f_twse.result()
+            tpex_map = f_tpex.result()
+
+        merged = {}
+        merged.update(twse_map)
+        merged.update(tpex_map)
+
+        if merged:
+            d_str = d.strftime("%Y/%m/%d")
+            valid_dates.append(d_str)
+            history[d_str] = merged
+        time.sleep(0.18)
 
     return valid_dates, history
 
 
 def parse_stock_cell(td) -> tuple[str, str] | None:
-    """從富邦 zgb0.djhtm 表格單元格解析股票代號與中文名稱。"""
+    """從富邦 zgb0.djhtm 表格單元格解析股票代號與中文名稱（相容 JS GenLink2stk 與純文字）。"""
     raw = str(td)
     m_js = re.search(
         r"GenLink2stk\s*\(\s*['\"][A-Za-z]*(\d{4,6}[A-Za-z]?)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)",
@@ -1241,40 +1148,31 @@ def parse_stock_cell(td) -> tuple[str, str] | None:
     return None
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def fetch_fubon_broker_rank_range(
-    broker_id: str,
-    start_iso: str,
-    end_iso: str,
-    check_exact_date: bool = False,
-) -> tuple[dict[str, dict], str]:
-    """向富邦 zgb0.djhtm 抓取單日或指定區間（5/10/20/40日）的分點買賣超排行。"""
-    sd = date.fromisoformat(start_iso)
-    ed = date.fromisoformat(end_iso)
-    e_param = f"{sd.year}-{sd.month}-{sd.day}"
-    f_param = f"{ed.year}-{ed.month}-{ed.day}"
+def fetch_fubon_broker_rank_single(broker_id: str, d: date) -> dict[str, dict]:
+    """抓取指定分點在單一日期的買超／賣超排行（zgb0.djhtm）。"""
+    d_param = f"{d.year}-{d.month}-{d.day}"
     url = (
         f"https://fubon-ebrokerdj.fbs.com.tw/z/zg/zgb/zgb0.djhtm"
-        f"?a={broker_id}&b={broker_id}&c=E&e={e_param}&f={f_param}"
+        f"?a={broker_id}&b={broker_id}&c=E&e={d_param}&f={d_param}"
     )
     result: dict[str, dict] = {}
-    page_date = ""
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=12)
+        resp = requests.get(url, headers=HEADERS, timeout=10)
         resp.encoding = "cp950"
         if not resp.ok:
-            return result, page_date
+            return result
     except requests.RequestException:
-        return result, page_date
+        return result
 
     soup = BeautifulSoup(resp.text, "html.parser")
     text_all = soup.get_text(" ", strip=True)
 
+    # 驗證頁面回傳的資料日期是否真的等於請求日期（避免假日重複抓到前一個交易日）
     m_date = re.search(r"資料日期[：:]\s*(\d{4}[/-]?\d{1,2}[/-]?\d{1,2}|\d{3}[/-]\d{1,2}[/-]\d{1,2})", text_all)
     if m_date:
-        page_date = parse_tw_date(m_date.group(1)) or ""
-        if check_exact_date and page_date and page_date != ed.strftime("%Y/%m/%d"):
-            return result, page_date
+        page_date = parse_tw_date(m_date.group(1))
+        if page_date and page_date != d.strftime("%Y/%m/%d"):
+            return result
 
     for tr in soup.find_all("tr"):
         if tr.find("tr"):
@@ -1292,76 +1190,44 @@ def fetch_fubon_broker_rank_range(
             if not parsed:
                 continue
             code, name = parsed
-            buy_v = safe_float(grp[1].get_text(strip=True))
-            sell_v = safe_float(grp[2].get_text(strip=True))
-            net_v = safe_float(grp[3].get_text(strip=True))
-            if net_v is None:
+            net_val = safe_float(grp[3].get_text(strip=True))
+            if net_val is None:
                 continue
             result[code] = {
                 "name": name,
-                "buy": int(round(buy_v or 0)),
-                "sell": int(round(sell_v or 0)),
-                "net": int(round(net_v)),
+                "net": int(round(net_val)),
             }
 
-    time.sleep(0.18)
-    return result, page_date
+    return result
 
 
-def load_broker_daily_history(broker_id: str, target_days: int = 10) -> tuple[list[str], dict[str, dict[str, dict]]]:
-    """往回抓取特定外資分點最近 target_days 個有效交易日的逐日進出排行（連買連賣模式用）。"""
-    candidate_dates = get_recent_trading_dates(max_days=target_days + 10)
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_broker_rank_history(broker_id: str, target_days: int = 10) -> tuple[list[str], dict[str, dict[str, dict]]]:
+    """往回抓取特定外資分點最近 target_days 個有效交易日的進出排行。"""
     valid_dates: list[str] = []
     history: dict[str, dict[str, dict]] = {}
+    today = date.today()
     last_sig = None
 
-    progress_bar = st.progress(0.0, text=f"正在載入分點近 {target_days} 個交易日明細...")
-    try:
-        for d in candidate_dates:
-            if len(valid_dates) >= target_days:
-                break
-            d_iso = d.isoformat()
-            day_map, _ = fetch_fubon_broker_rank_range(broker_id, d_iso, d_iso, check_exact_date=True)
-            if day_map:
-                sig = tuple(sorted((k, v["net"]) for k, v in list(day_map.items())[:15]))
-                if sig != last_sig:
-                    d_str = d.strftime("%Y/%m/%d")
-                    valid_dates.append(d_str)
-                    history[d_str] = day_map
-                    last_sig = sig
-                    progress_bar.progress(
-                        min(len(valid_dates) / target_days, 1.0),
-                        text=f"正在載入分點排行：{len(valid_dates)} / {target_days} 個交易日",
-                    )
-    finally:
-        progress_bar.empty()
+    for offset in range(0, 32):
+        if len(valid_dates) >= target_days:
+            break
+        d = today - timedelta(days=offset)
+        if d.weekday() >= 5:
+            continue
+
+        day_map = fetch_fubon_broker_rank_single(broker_id, d)
+        if day_map:
+            # 額外防呆：若與上一筆抓到的內容完全一致則略過
+            sig = tuple(sorted((k, v["net"]) for k, v in list(day_map.items())[:15]))
+            if sig != last_sig:
+                d_str = d.strftime("%Y/%m/%d")
+                valid_dates.append(d_str)
+                history[d_str] = day_map
+                last_sig = sig
+        time.sleep(0.18)
 
     return valid_dates, history
-
-
-def pass_common_filters(
-    code: str,
-    mkt: str,
-    dir_info: dict,
-    market_filter: str,
-    exclude_etf: bool,
-    min_vol_lots: int,
-    has_directory: bool,
-) -> bool:
-    """共用條件檢查：排除權證、ETF、市場別與最低日成交量（張）。"""
-    if len(code) >= 6 and not code.startswith("00"):
-        return False
-    if exclude_etf and code.startswith("00"):
-        return False
-    if market_filter == "僅上市" and mkt != "TW":
-        return False
-    if market_filter == "僅上櫃" and mkt != "TWO":
-        return False
-    if has_directory and min_vol_lots > 0:
-        vol_lots = dir_info.get("vol_lots")
-        if vol_lots is None or vol_lots < min_vol_lots:
-            return False
-    return True
 
 
 def compute_streak_results(
@@ -1373,323 +1239,86 @@ def compute_streak_results(
     min_days: int,
     market_filter: str,
     exclude_etf: bool,
-    min_vol_lots: int,
     min_lots: int,
     directory: dict[str, dict],
 ) -> pd.DataFrame:
-    """計算【連續買超／連續賣超】名單（嚴格排除投信為 0 的標的）。"""
+    """依據篩選條件計算連買或連賣天數與區間累計張數。"""
     if not valid_dates:
         return pd.DataFrame()
 
-    latest_map = history[valid_dates[0]]
+    latest_date = valid_dates[0]
+    latest_map = history[latest_date]
     total_days = len(valid_dates)
-    has_dir = len(directory) > 0
     results = []
 
     for code, item in latest_map.items():
-        dir_info = directory.get(code, {})
-        mkt = item.get("market") or dir_info.get("market") or ""
-        if not pass_common_filters(code, mkt, dir_info, market_filter, exclude_etf, min_vol_lots, has_dir):
+        # 排除 6 碼權證
+        if len(code) >= 6 and not code.startswith("00"):
+            continue
+        if exclude_etf and code.startswith("00"):
             continue
 
-        if source_type == "insti" and metric_key == "both":
-            f_vals = [history[d].get(code, {}).get("foreign", 0) for d in valid_dates]
-            t_vals = [history[d].get(code, {}).get("trust", 0) for d in valid_dates]
-            daily_vals = [f + t for f, t in zip(f_vals, t_vals)]
+        dir_info = directory.get(code, {})
+        mkt = item.get("market") or dir_info.get("market") or ""
+        if market_filter == "僅上市" and mkt != "TW":
+            continue
+        if market_filter == "僅上櫃" and mkt != "TWO":
+            continue
 
-            # 嚴格要求連續區間內每一天外資與投信皆不可為 0（同為正或同為負）
-            streak = 0
-            for f_v, t_v in zip(f_vals, t_vals):
-                if t_v == 0 or f_v == 0:
-                    break
-                if direction == "連買" and f_v > 0 and t_v > 0:
-                    streak += 1
-                elif direction == "連賣" and f_v < 0 and t_v < 0:
-                    streak += 1
-                else:
-                    break
-            f_sum = sum(f_vals[:streak])
-            t_sum = sum(t_vals[:streak])
-            # 雙重防呆：投信與外資累計值嚴格不可為 0
-            if t_sum == 0 or f_sum == 0:
-                continue
-        else:
-            daily_vals = []
-            for d_str in valid_dates:
-                rec = history[d_str].get(code)
-                if rec is None:
-                    daily_vals.append(0)
-                else:
-                    daily_vals.append(rec[metric_key] if source_type == "insti" else rec["net"])
+        # 收集該股票在各交易日的買賣超張數（由新到舊）
+        daily_vals = []
+        for d_str in valid_dates:
+            rec = history[d_str].get(code)
+            if rec is None:
+                daily_vals.append(0)
+            else:
+                daily_vals.append(rec[metric_key] if source_type == "insti" else rec["net"])
 
-            streak = 0
-            for v in daily_vals:
-                if v == 0:
-                    break
-                if direction == "連買" and v > 0:
-                    streak += 1
-                elif direction == "連賣" and v < 0:
-                    streak += 1
-                else:
-                    break
-            f_sum, t_sum = None, None
+        # 計算從最新交易日往回推的連續天數
+        streak = 0
+        for v in daily_vals:
+            if direction == "連買" and v > 0:
+                streak += 1
+            elif direction == "連賣" and v < 0:
+                streak += 1
+            else:
+                break
 
         if streak < min_days:
             continue
 
-        cum_lots = sum(daily_vals[:streak])
-        if cum_lots == 0:
+        streak_sum = sum(daily_vals[:streak])
+        if direction == "連買" and streak_sum < min_lots:
             continue
-        if direction == "連買" and cum_lots < min_lots:
-            continue
-        if direction == "連賣" and abs(cum_lots) < min_lots:
+        if direction == "連賣" and abs(streak_sum) < min_lots:
             continue
 
-        close_v = dir_info.get("close")
-        cum_amount = (cum_lots * close_v * 1000.0) if close_v is not None else None
         name = dir_info.get("name") or item.get("name") or ""
-
         row = {
             "code": code,
             "name": name,
             "market": "上市" if mkt == "TW" else ("上櫃" if mkt == "TWO" else "-"),
-            "close": close_v,
+            "close": dir_info.get("close"),
             "change_pct": dir_info.get("change_pct"),
-            "vol_lots": dir_info.get("vol_lots"),
-            "days_metric": streak,
+            "streak": streak,
             "is_max_streak": streak == total_days,
-            "foreign_sum": f_sum,
-            "trust_sum": t_sum,
-            "cum_lots": cum_lots,
-            "abs_lots": abs(cum_lots),
-            "cum_amount": cum_amount,
-            "abs_amount": abs(cum_amount) if cum_amount is not None else -1.0,
+            "streak_sum": streak_sum,
+            "abs_sum": abs(streak_sum),
         }
-        for i, d_str in enumerate(valid_dates[:5]):
+        for i, d_str in enumerate(valid_dates):
             row[d_str] = daily_vals[i]
         results.append(row)
 
     return pd.DataFrame(results)
 
 
-def compute_period_insti_results(
-    valid_dates: list[str],
-    history: dict[str, dict[str, dict]],
-    metric_key: str,
-    is_buy: bool,
-    market_filter: str,
-    exclude_etf: bool,
-    min_vol_lots: int,
-    min_lots: int,
-    directory: dict[str, dict],
-    require_latest_trust_nonzero: bool = False,
-) -> pd.DataFrame:
-    """計算【近 N 日買超／賣超】三大法人名單（嚴格禁止投信為 0，必須正或負才列入統計）。"""
-    if not valid_dates:
-        return pd.DataFrame()
-
-    all_codes: dict[str, dict] = {}
-    for d_str in valid_dates:
-        for code, rec in history[d_str].items():
-            if code not in all_codes:
-                all_codes[code] = rec
-
-    has_dir = len(directory) > 0
-    n_days = len(valid_dates)
-    results = []
-
-    for code, sample in all_codes.items():
-        dir_info = directory.get(code, {})
-        mkt = sample.get("market") or dir_info.get("market") or ""
-        if not pass_common_filters(code, mkt, dir_info, market_filter, exclude_etf, min_vol_lots, has_dir):
-            continue
-
-        f_vals = [history[d].get(code, {}).get("foreign", 0) for d in valid_dates]
-        t_vals = [history[d].get(code, {}).get("trust", 0) for d in valid_dates]
-        f_sum = sum(f_vals)
-        t_sum = sum(t_vals)
-
-        # 嚴格防呆：只要模式包含投信，投信數值絕對不可為 0（買超必為正、賣超必為負）
-        if metric_key in ("both", "trust"):
-            if t_sum == 0:
-                continue
-            if is_buy and t_sum <= 0:
-                continue
-            if (not is_buy) and t_sum >= 0:
-                continue
-            # 若使用者勾選「最新交易日投信也不可為 0」，再檢查最新一日方向
-            if require_latest_trust_nonzero:
-                latest_t = t_vals[0]
-                if latest_t == 0:
-                    continue
-                if is_buy and latest_t <= 0:
-                    continue
-                if (not is_buy) and latest_t >= 0:
-                    continue
-
-        if metric_key == "both":
-            if is_buy:
-                if not (f_sum > 0 and t_sum > 0):
-                    continue
-                f_days = sum(1 for v in f_vals if v > 0)
-                t_days = sum(1 for v in t_vals if v > 0)
-            else:
-                if not (f_sum < 0 and t_sum < 0):
-                    continue
-                f_days = sum(1 for v in f_vals if v < 0)
-                t_days = sum(1 for v in t_vals if v < 0)
-
-            # 確保外資與投信在近 N 日內都確實有同向交易日（非 0）
-            if f_days <= 0 or t_days <= 0:
-                continue
-
-            cum_lots = f_sum + t_sum
-            daily_vals = [f + t for f, t in zip(f_vals, t_vals)]
-            active_days = sum(1 for v in daily_vals if (v > 0 if is_buy else v < 0))
-        elif metric_key == "foreign":
-            if is_buy and f_sum <= 0:
-                continue
-            if not is_buy and f_sum >= 0:
-                continue
-            cum_lots = f_sum
-            daily_vals = f_vals
-            f_days = sum(1 for v in f_vals if (v > 0 if is_buy else v < 0))
-            t_days = 0
-            active_days = f_days
-        else:  # trust
-            if is_buy and t_sum <= 0:
-                continue
-            if not is_buy and t_sum >= 0:
-                continue
-            t_days = sum(1 for v in t_vals if (v > 0 if is_buy else v < 0))
-            if t_days <= 0:
-                continue
-            cum_lots = t_sum
-            daily_vals = t_vals
-            f_days = 0
-            active_days = t_days
-
-        if cum_lots == 0 or abs(cum_lots) < min_lots:
-            continue
-
-        close_v = dir_info.get("close")
-        cum_amount = (cum_lots * close_v * 1000.0) if close_v is not None else None
-        name = dir_info.get("name") or sample.get("name") or ""
-
-        row = {
-            "code": code,
-            "name": name,
-            "market": "上市" if mkt == "TW" else ("上櫃" if mkt == "TWO" else "-"),
-            "close": close_v,
-            "change_pct": dir_info.get("change_pct"),
-            "vol_lots": dir_info.get("vol_lots"),
-            "n_days": n_days,
-            "days_metric": active_days,
-            "foreign_sum": f_sum,
-            "foreign_days": f_days,
-            "trust_sum": t_sum,
-            "trust_days": t_days,
-            "cum_lots": cum_lots,
-            "abs_lots": abs(cum_lots),
-            "cum_amount": cum_amount,
-            "abs_amount": abs(cum_amount) if cum_amount is not None else -1.0,
-        }
-        for i, d_str in enumerate(valid_dates[:5]):
-            row[d_str] = daily_vals[i]
-        results.append(row)
-
-    return pd.DataFrame(results)
-
-
-def compute_period_broker_results(
-    broker_map: dict[str, dict],
-    is_buy: bool,
-    market_filter: str,
-    exclude_etf: bool,
-    min_vol_lots: int,
-    min_lots: int,
-    directory: dict[str, dict],
-) -> pd.DataFrame:
-    """計算【近 N 日買超／賣超】單一外資分點區間排行結果（含買進、賣出、累計張數與累計金額）。"""
-    has_dir = len(directory) > 0
-    results = []
-
-    for code, item in broker_map.items():
-        dir_info = directory.get(code, {})
-        mkt = dir_info.get("market") or ""
-        if not pass_common_filters(code, mkt, dir_info, market_filter, exclude_etf, min_vol_lots, has_dir):
-            continue
-
-        net_lots = item["net"]
-        if net_lots == 0:
-            continue
-        if is_buy and net_lots <= 0:
-            continue
-        if not is_buy and net_lots >= 0:
-            continue
-        if abs(net_lots) < min_lots:
-            continue
-
-        close_v = dir_info.get("close")
-        cum_amount = (net_lots * close_v * 1000.0) if close_v is not None else None
-        name = dir_info.get("name") or item.get("name") or ""
-
-        results.append(
-            {
-                "code": code,
-                "name": name,
-                "market": "上市" if mkt == "TW" else ("上櫃" if mkt == "TWO" else "-"),
-                "close": close_v,
-                "change_pct": dir_info.get("change_pct"),
-                "vol_lots": dir_info.get("vol_lots"),
-                "buy_lots": item["buy"],
-                "sell_lots": item["sell"],
-                "days_metric": 0,
-                "cum_lots": net_lots,
-                "abs_lots": abs(net_lots),
-                "cum_amount": cum_amount,
-                "abs_amount": abs(cum_amount) if cum_amount is not None else -1.0,
-            }
-        )
-
-    return pd.DataFrame(results)
-
-
-def render_scanner_html_table(
-    df: pd.DataFrame,
-    scan_mode: str,
-    source_type: str,
-    metric_key: str,
-    is_buy: bool,
-    valid_dates: list[str],
-    period_n: int = 10,
-) -> None:
-    """渲染深色選股結果表，包含累計張數、累計金額與開新分頁看圖超連結。"""
+def render_scanner_html_table(df: pd.DataFrame, valid_dates: list[str], direction: str) -> None:
+    """渲染深色選股結果表，每檔股票皆為開新分頁直接看盤的超連結。"""
     display_dates = valid_dates[:5]
-    short_headers = [d[5:] for d in display_dates]
+    short_headers = [d[5:] for d in display_dates]  # 顯示 MM/DD
+
     th_days = "".join(f"<th>{h}</th>" for h in short_headers)
-
-    is_streak = scan_mode == "連續買超／連續賣超"
-    is_broker_period = (not is_streak) and (source_type == "broker")
-    is_both_period = (not is_streak) and (source_type == "insti") and (metric_key == "both")
-    is_both_streak = is_streak and (source_type == "insti") and (metric_key == "both")
-
-    extra_ths = ""
-    if is_streak:
-        extra_ths += '<th class="center">連續狀態</th>'
-        if is_both_streak:
-            extra_ths += "<th>外資累計</th><th>投信累計</th>"
-    elif is_both_period:
-        extra_ths += f"<th>外資近{period_n}日</th><th>投信近{period_n}日</th>"
-    elif is_broker_period:
-        extra_ths += f"<th>近{period_n}日買進</th><th>近{period_n}日賣出</th>"
-    else:
-        act = "買超" if is_buy else "賣超"
-        extra_ths += f'<th class="center">{act}天數</th>'
-
-    lots_hdr = "合計張數(張)" if (is_both_period or is_both_streak) else "累計張數(張)"
-    amt_hdr = "累計金額(估)"
-    tail_ths = "" if is_broker_period else th_days
+    sum_label = "連買合計(張)" if direction == "連買" else "連賣合計(張)"
 
     rows_html = []
     for _, r in df.iterrows():
@@ -1707,50 +1336,19 @@ def render_scanner_html_table(
             pct_cls = "num-eq"
             pct_str = "--"
 
-        vol_str = f"{int(r['vol_lots']):,}" if pd.notna(r["vol_lots"]) else "--"
+        plus_mark = "+" if r["is_max_streak"] else ""
+        action_char = "買" if direction == "連買" else "賣"
+        badge_cls = "badge-buy" if direction == "連買" else "badge-sell"
+        badge_txt = f"連 {int(r['streak'])}{plus_mark} {action_char}"
 
-        extra_tds = ""
-        if is_streak:
-            plus_mark = "+" if r.get("is_max_streak") else ""
-            action_char = "買" if is_buy else "賣"
-            badge_cls = "badge-buy" if is_buy else "badge-sell"
-            extra_tds += f'<td class="center"><span class="{badge_cls}">連 {int(r["days_metric"])}{plus_mark} {action_char}</span></td>'
-            if is_both_streak:
-                fv, tv = int(r["foreign_sum"]), int(r["trust_sum"])
-                f_cls = "num-up" if fv > 0 else "num-dn"
-                t_cls = "num-up" if tv > 0 else "num-dn"
-                extra_tds += f'<td class="{f_cls}">{fv:+,}</td><td class="{t_cls}">{tv:+,}</td>'
-        elif is_both_period:
-            fv, tv = int(r["foreign_sum"]), int(r["trust_sum"])
-            fd, td_cnt = int(r["foreign_days"]), int(r["trust_days"])
-            f_cls = "num-up" if fv > 0 else "num-dn"
-            t_cls = "num-up" if tv > 0 else "num-dn"
-            act_w = "買" if is_buy else "賣"
-            extra_tds += (
-                f'<td class="{f_cls}">{fv:+,}<span class="sub-days">({act_w}{fd}日)</span></td>'
-                f'<td class="{t_cls}">{tv:+,}<span class="sub-days">({act_w}{td_cnt}日)</span></td>'
-            )
-        elif is_broker_period:
-            extra_tds += f'<td>{int(r["buy_lots"]):,}</td><td>{int(r["sell_lots"]):,}</td>'
-        else:
-            badge_cls = "badge-buy" if is_buy else "badge-sell"
-            extra_tds += f'<td class="center"><span class="{badge_cls}">{int(r["days_metric"])} / {int(r["n_days"])} 日</span></td>'
+        sum_val = int(r["streak_sum"])
+        sum_cls = "num-up" if sum_val > 0 else ("num-dn" if sum_val < 0 else "num-eq")
 
-        cum_lots = int(r["cum_lots"])
-        lots_cls = "num-up" if cum_lots > 0 else ("num-dn" if cum_lots < 0 else "num-eq")
-
-        cum_amt = r["cum_amount"]
-        amt_str = format_twd_amount(cum_amt)
-        amt_cls = "amt-up" if (pd.notna(cum_amt) and cum_amt > 0) else ("amt-dn" if (pd.notna(cum_amt) and cum_amt < 0) else "num-eq")
-
-        tail_tds = ""
-        if not is_broker_period:
-            day_cells = []
-            for d_str in display_dates:
-                v = int(r[d_str])
-                cls = "num-up" if v > 0 else ("num-dn" if v < 0 else "num-eq")
-                day_cells.append(f'<td class="{cls}">{v:+,}</td>')
-            tail_tds = "".join(day_cells)
+        day_cells = []
+        for d_str in display_dates:
+            v = int(r[d_str])
+            cls = "num-up" if v > 0 else ("num-dn" if v < 0 else "num-eq")
+            day_cells.append(f'<td class="{cls}">{v:+,}</td>')
 
         rows_html.append(
             f"<tr>"
@@ -1758,11 +1356,9 @@ def render_scanner_html_table(
             f'<td class="center"><span class="{mkt_cls}">{mkt}</span></td>'
             f"<td>{close_str}</td>"
             f'<td class="{pct_cls}">{pct_str}</td>'
-            f"<td>{vol_str}</td>"
-            f"{extra_tds}"
-            f'<td class="{lots_cls}">{cum_lots:+,}</td>'
-            f'<td class="{amt_cls}">{amt_str}</td>'
-            f"{tail_tds}"
+            f'<td class="center"><span class="{badge_cls}">{badge_txt}</span></td>'
+            f'<td class="{sum_cls}">{sum_val:+,}</td>'
+            f"{''.join(day_cells)}"
             f"</tr>"
         )
 
@@ -1775,11 +1371,9 @@ def render_scanner_html_table(
             <th class="center">市場</th>
             <th>最新收盤</th>
             <th>漲跌幅</th>
-            <th>成交量(張)</th>
-            {extra_ths}
-            <th>{lots_hdr}</th>
-            <th>{amt_hdr}</th>
-            {tail_ths}
+            <th class="center">連續狀態</th>
+            <th>{sum_label}</th>
+            {th_days}
           </tr>
         </thead>
         <tbody>
@@ -1808,7 +1402,7 @@ with st.sidebar:
     st.markdown("### 功能分頁")
     page_mode = st.radio(
         "選擇功能",
-        ["分點籌碼看盤", "籌碼選股掃描"],
+        ["分點籌碼看盤", "連買連賣選股"],
         key="page_mode",
         label_visibility="collapsed",
     )
@@ -1816,7 +1410,11 @@ with st.sidebar:
 
     if page_mode == "分點籌碼看盤":
         st.markdown("#### 籌碼看盤設定")
-        stock_id = st.text_input("股票代號", key="chart_stock_id", max_chars=6).strip()
+        stock_id = st.text_input(
+            "股票代號",
+            key="chart_stock_id",
+            max_chars=6,
+        ).strip()
 
         today = date.today()
         preset = st.selectbox("統計區間", ["近 3 個月", "近 6 個月", "近 1 年", "自訂日期"], index=1)
@@ -1842,44 +1440,13 @@ with st.sidebar:
             st.rerun()
 
     else:
-        st.markdown("#### 選股掃描條件")
-        scan_mode = st.selectbox(
-            "掃描模式",
-            ["連續買超／連續賣超", "近 N 日買超", "近 N 日賣超"],
-            index=1,
-        )
-
-        require_latest_trust_nonzero = False
-        if scan_mode == "連續買超／連續賣超":
-            scan_source_label = st.selectbox("追蹤對象", list(STREAK_SOURCES.keys()), index=0)
-            direction = st.selectbox("買賣方向", ["連買", "連賣"], index=0)
-            min_days = st.selectbox("連續天數（天以上）", [2, 3, 4, 5, 6, 7, 8, 10], index=1)
-            period_n = 10
-        elif scan_mode == "近 N 日買超":
-            scan_source_label = st.selectbox("追蹤對象", list(PERIOD_BUY_SOURCES.keys()), index=0)
-            period_n = st.selectbox("統計區間（交易日）", [5, 10, 20, 40], index=1, format_func=lambda x: f"近 {x} 日")
-            direction = "買超"
-            min_days = 1
-            if PERIOD_BUY_SOURCES[scan_source_label][1] in ("both", "trust"):
-                require_latest_trust_nonzero = st.checkbox(
-                    "最新交易日投信也不可為 0（當日須買超）",
-                    value=False,
-                )
-        else:
-            scan_source_label = st.selectbox("追蹤對象", list(PERIOD_SELL_SOURCES.keys()), index=0)
-            period_n = st.selectbox("統計區間（交易日）", [5, 10, 20, 40], index=1, format_func=lambda x: f"近 {x} 日")
-            direction = "賣超"
-            min_days = 1
-            if PERIOD_SELL_SOURCES[scan_source_label][1] in ("both", "trust"):
-                require_latest_trust_nonzero = st.checkbox(
-                    "最新交易日投信也不可為 0（當日須賣超）",
-                    value=False,
-                )
-
+        st.markdown("#### 選股篩選條件")
+        scan_source_label = st.selectbox("追蹤對象", list(SCAN_SOURCES.keys()), index=0)
+        direction = st.selectbox("買賣方向", ["連買", "連賣"], index=0)
+        min_days = st.selectbox("連續天數（天以上）", [2, 3, 4, 5, 6, 7, 8, 10], index=1)
         market_filter = st.selectbox("市場別", ["全部（上市＋上櫃）", "僅上市", "僅上櫃"], index=0)
         exclude_etf = st.checkbox("排除 ETF（00 開頭）", value=True)
-        min_vol_lots = st.number_input("最低日成交量（張）", min_value=0, max_value=500000, value=500, step=100)
-        min_lots = st.number_input("最低累計張數（張）", min_value=0, max_value=500000, value=100, step=100)
+        min_lots = st.number_input("最低累計張數", min_value=0, max_value=500000, value=300, step=100)
 
         st.markdown("---")
         if st.button("清除快取並重新抓取最新盤後", width="stretch"):
@@ -1952,127 +1519,53 @@ if page_mode == "分點籌碼看盤":
         st.dataframe(table.iloc[::-1], width="stretch", hide_index=True)
 
 else:
-    # ================= 籌碼選股掃描頁面 =================
-    directory = fetch_tw_stock_directory()
+    # ================= 連買連賣選股頁面 =================
+    source_type, metric_key = SCAN_SOURCES[scan_source_label]
+    fetch_days = 12 if min_days >= 8 else 10
 
-    if scan_mode == "連續買超／連續賣超":
-        source_type, metric_key = STREAK_SOURCES[scan_source_label]
-        is_buy = direction == "連買"
-        fetch_days = 12 if min_days >= 8 else 10
-
+    with st.spinner(f"正在抓取【{scan_source_label}】近 {fetch_days} 個交易日籌碼資料（首次約需 3～6 秒，之後切換條件立即顯示）..."):
+        directory = fetch_tw_stock_directory()
         if source_type == "insti":
-            valid_dates, history = load_insti_history(target_days=fetch_days)
+            valid_dates, history = fetch_insti_history(target_days=fetch_days)
         else:
-            valid_dates, history = load_broker_daily_history(broker_id=metric_key, target_days=fetch_days)
+            valid_dates, history = fetch_broker_rank_history(broker_id=metric_key, target_days=fetch_days)
 
-        if not valid_dates:
-            st.error("暫時無法取得籌碼資料，請稍後按左側「清除快取並重新抓取」再試一次。")
-            st.stop()
+    if not valid_dates:
+        st.error("暫時無法取得籌碼資料，請稍後按左側「清除快取並重新抓取」再試一次。")
+        st.stop()
 
-        res_df = compute_streak_results(
-            valid_dates=valid_dates,
-            history=history,
-            source_type=source_type,
-            metric_key=metric_key,
-            direction=direction,
-            min_days=min_days,
-            market_filter=market_filter,
-            exclude_etf=exclude_etf,
-            min_vol_lots=int(min_vol_lots),
-            min_lots=int(min_lots),
-            directory=directory,
-        )
-        date_range_label = f"資料基準日：<b>{valid_dates[0]}</b>"
-        mode_title = f"【{scan_source_label}】{direction} {min_days} 天以上"
-
-    else:
-        source_map = PERIOD_BUY_SOURCES if scan_mode == "近 N 日買超" else PERIOD_SELL_SOURCES
-        source_type, metric_key = source_map[scan_source_label]
-        is_buy = scan_mode == "近 N 日買超"
-
-        if source_type == "insti":
-            valid_dates, history = load_insti_history(target_days=period_n)
-            if not valid_dates:
-                st.error("暫時無法取得三大法人資料，請稍後重試。")
-                st.stop()
-
-            res_df = compute_period_insti_results(
-                valid_dates=valid_dates,
-                history=history,
-                metric_key=metric_key,
-                is_buy=is_buy,
-                market_filter=market_filter,
-                exclude_etf=exclude_etf,
-                min_vol_lots=int(min_vol_lots),
-                min_lots=int(min_lots),
-                directory=directory,
-                require_latest_trust_nonzero=require_latest_trust_nonzero,
-            )
-            date_range_label = f"統計區間：<b>{valid_dates[-1]} ～ {valid_dates[0]}</b>（共 {len(valid_dates)} 交易日）"
-        else:
-            td_list = get_recent_trading_dates(max_days=period_n + 5)
-            end_d = td_list[0]
-            broker_map: dict[str, dict] = {}
-            for idx_try in range(min(3, len(td_list))):
-                cand_end = td_list[idx_try]
-                cand_start = td_list[min(idx_try + period_n - 1, len(td_list) - 1)]
-                with st.spinner(f"正在查詢【{scan_source_label}】近 {period_n} 個交易日區間買賣超排行..."):
-                    bmap, _ = fetch_fubon_broker_rank_range(
-                        broker_id=metric_key,
-                        start_iso=cand_start.isoformat(),
-                        end_iso=cand_end.isoformat(),
-                        check_exact_date=False,
-                    )
-                if bmap:
-                    broker_map = bmap
-                    start_d, end_d = cand_start, cand_end
-                    break
-
-            if not broker_map:
-                st.error("暫時無法取得富邦分點區間資料，請稍後再試。")
-                st.stop()
-
-            valid_dates = [end_d.strftime("%Y/%m/%d"), start_d.strftime("%Y/%m/%d")]
-            res_df = compute_period_broker_results(
-                broker_map=broker_map,
-                is_buy=is_buy,
-                market_filter=market_filter,
-                exclude_etf=exclude_etf,
-                min_vol_lots=int(min_vol_lots),
-                min_lots=int(min_lots),
-                directory=directory,
-            )
-            date_range_label = f"統計區間：<b>{start_d.strftime('%Y/%m/%d')} ～ {end_d.strftime('%Y/%m/%d')}</b>（近 {period_n} 交易日）"
-
-        mode_title = f"【{scan_source_label}】近 {period_n} 日{direction}"
-
-    trust_rule_badge = ""
-    if source_type == "insti" and metric_key in ("both", "trust"):
-        latest_txt = "且最新交易日投信同向不為 0" if require_latest_trust_nonzero else ""
-        trust_rule_badge = f"｜<span style='color:#FFD54F;'>已鎖定：投信數值嚴格不為 0（買超必正、賣超必負{latest_txt}）</span>"
-
-    extra_note = (
-        "<br><span style='color:#9AA0A6;font-size:12.5px;'>註：特定分點模式係取該券商區間買賣超進榜前段個股；累計金額以最新收盤價估算。</span>"
-        if source_type == "broker"
-        else "<br><span style='color:#9AA0A6;font-size:12.5px;'>註：累計金額以「累計張數 × 最新收盤價」估算；點擊任一股票名稱將自動開新分頁顯示完整 K 線與三大外資分點進出。</span>"
+    res_df = compute_streak_results(
+        valid_dates=valid_dates,
+        history=history,
+        source_type=source_type,
+        metric_key=metric_key,
+        direction=direction,
+        min_days=min_days,
+        market_filter=market_filter,
+        exclude_etf=exclude_etf,
+        min_lots=int(min_lots),
+        directory=directory,
     )
 
+    extra_note = (
+        "（註：特定分點模式係針對該券商每日買賣超進榜前段個股計算連續進出）"
+        if source_type == "broker"
+        else ""
+    )
     st.markdown(
         f"""
         <div class="scan-summary">
-          <b>{mode_title}</b>
-          ｜{date_range_label}
-          ｜篩選門檻：日量 ≥ <b>{int(min_vol_lots):,} 張</b>、累計 ≥ <b>{int(min_lots):,} 張</b>
+          <b>【{scan_source_label}】{direction} {min_days} 天以上</b>
+          ｜資料基準日：<b>{valid_dates[0]}</b>
           ｜符合檔數：<b>{len(res_df)} 檔</b>
-          {trust_rule_badge}
-          {extra_note}
+          ｜點擊股票名稱將自動開新分頁查看詳細 K 線與三大分點籌碼 {extra_note}
         </div>
         """,
         unsafe_allow_html=True,
     )
 
     if res_df.empty:
-        st.warning("目前條件下沒有符合的股票，可試著調低「最低日成交量」或「最低累計張數」。")
+        st.warning("目前條件下沒有符合的股票，可試著調低「連續天數」或「最低累計張數」。")
         st.stop()
 
     # 搜尋列、排序方式與 CSV 匯出
@@ -2082,15 +1575,7 @@ else:
     with c2:
         sort_opt = st.selectbox(
             "排序方式",
-            [
-                "累計金額（由大到小）",
-                "累計張數（由大到小）",
-                "連續／買賣天數（由多到少）",
-                "日成交量（由大到小）",
-                "漲跌幅（由高到低）",
-                "最新收盤價（由高到低）",
-                "股票代號（由小到大）",
-            ],
+            ["累計張數（由大到小）", "連續天數（由多到少）", "漲跌幅（由高到低）", "最新收盤價（由高到低）", "股票代號（由小到大）"],
             index=0,
         )
 
@@ -2101,14 +1586,10 @@ else:
             | filtered["name"].str.contains(kw, case=False, na=False)
         ]
 
-    if sort_opt == "累計金額（由大到小）":
-        filtered = filtered.sort_values(["abs_amount", "abs_lots"], ascending=[False, False])
-    elif sort_opt == "累計張數（由大到小）":
-        filtered = filtered.sort_values(["abs_lots", "abs_amount"], ascending=[False, False])
-    elif sort_opt == "連續／買賣天數（由多到少）":
-        filtered = filtered.sort_values(["days_metric", "abs_amount"], ascending=[False, False])
-    elif sort_opt == "日成交量（由大到小）":
-        filtered = filtered.sort_values("vol_lots", ascending=False, na_position="last")
+    if sort_opt == "累計張數（由大到小）":
+        filtered = filtered.sort_values(["abs_sum", "streak"], ascending=[False, False])
+    elif sort_opt == "連續天數（由多到少）":
+        filtered = filtered.sort_values(["streak", "abs_sum"], ascending=[False, False])
     elif sort_opt == "漲跌幅（由高到低）":
         filtered = filtered.sort_values("change_pct", ascending=False, na_position="last")
     elif sort_opt == "最新收盤價（由高到低）":
@@ -2118,26 +1599,14 @@ else:
 
     with c3:
         st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-        export_df = filtered.copy()
-        export_df["累計金額(萬元)"] = (export_df["cum_amount"] / 1e4).round(1)
-        base_cols = ["code", "name", "market", "close", "change_pct", "vol_lots", "cum_lots", "累計金額(萬元)"]
-        extra_exp = [c for c in ("foreign_sum", "trust_sum", "buy_lots", "sell_lots") if c in export_df.columns and export_df[c].notna().any()]
-        day_exp = [d for d in valid_dates[:5] if d in export_df.columns]
-        csv_bytes = export_df[base_cols + extra_exp + day_exp].to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
+        export_cols = ["code", "name", "market", "close", "change_pct", "streak", "streak_sum"] + valid_dates
+        csv_bytes = filtered[export_cols].to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
         st.download_button(
             label="匯出 CSV",
             data=csv_bytes,
-            file_name=f"{scan_mode}_{period_n}日_{valid_dates[0].replace('/', '')}.csv",
+            file_name=f"{scan_source_label}_{direction}{min_days}天_{valid_dates[0].replace('/', '')}.csv",
             mime="text/csv",
             width="stretch",
         )
 
-    render_scanner_html_table(
-        df=filtered,
-        scan_mode=scan_mode,
-        source_type=source_type,
-        metric_key=metric_key,
-        is_buy=is_buy,
-        valid_dates=valid_dates,
-        period_n=period_n,
-    )
+    render_scanner_html_table(filtered, valid_dates, direction)
