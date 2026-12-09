@@ -1,6 +1,8 @@
+import html as html_lib
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 import pandas as pd
@@ -10,9 +12,9 @@ import streamlit.components.v1 as components
 import yfinance as yf
 from bs4 import BeautifulSoup
 
-st.set_page_config(page_title="台股外資分點籌碼看盤", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="台股外資分點籌碼看盤 & 選股", layout="wide", initial_sidebar_state="expanded")
 
-# 全站強制深色看盤風格，並保留上方工具列高度避免遮住開高低收列
+# 全站強制深色看盤風格
 st.markdown(
     """
     <style>
@@ -27,7 +29,8 @@ st.markdown(
         [data-testid="stSidebar"] * {
             color: #E8EAED !important;
         }
-        [data-testid="stSidebar"] input, [data-testid="stSidebar"] [data-baseweb="select"] > div {
+        [data-testid="stSidebar"] input,
+        [data-testid="stSidebar"] [data-baseweb="select"] > div {
             background-color: #1B1F27 !important;
             color: #FFFFFF !important;
             border-color: #3A3F4B !important;
@@ -39,18 +42,111 @@ st.markdown(
         }
         .block-container {
             padding-top: 3.2rem !important;
-            padding-bottom: 0.5rem !important;
-            padding-left: 0.8rem !important;
-            padding-right: 0.8rem !important;
+            padding-bottom: 1.0rem !important;
+            padding-left: 0.9rem !important;
+            padding-right: 0.9rem !important;
             max-width: 100% !important;
         }
         #MainMenu, footer { visibility: hidden; }
+
+        /* 選股結果深色表格樣式 */
+        .scan-summary {
+            background: #0D1016;
+            border: 1px solid #2A2F3A;
+            border-left: 4px solid #FFD54F;
+            padding: 10px 14px;
+            border-radius: 4px;
+            margin-bottom: 12px;
+            font-size: 14px;
+            color: #E8EAED;
+        }
+        .scan-table-wrap {
+            width: 100%;
+            overflow-x: auto;
+            border: 1px solid #2B303B;
+            border-radius: 4px;
+            background: #07090D;
+        }
+        table.scan-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-family: "Microsoft JhengHei", "PingFang TC", Consolas, monospace;
+            font-size: 13.5px;
+            color: #E8EAED;
+            white-space: nowrap;
+        }
+        table.scan-table thead th {
+            background: #141821;
+            color: #CFD8DC;
+            font-weight: 700;
+            padding: 9px 10px;
+            border-bottom: 2px solid #39404F;
+            text-align: right;
+            position: sticky;
+            top: 0;
+        }
+        table.scan-table thead th.left { text-align: left; }
+        table.scan-table thead th.center { text-align: center; }
+        table.scan-table tbody td {
+            padding: 8px 10px;
+            border-bottom: 1px solid #1C2029;
+            text-align: right;
+        }
+        table.scan-table tbody td.left { text-align: left; }
+        table.scan-table tbody td.center { text-align: center; }
+        table.scan-table tbody tr:hover {
+            background: #181E2A;
+        }
+        a.stk-link {
+            color: #FFD54F !important;
+            font-weight: 700;
+            text-decoration: none;
+        }
+        a.stk-link:hover {
+            color: #FFF59D !important;
+            text-decoration: underline;
+        }
+        .mkt-tw {
+            background: #1B2A44;
+            color: #82B1FF;
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-size: 11.5px;
+        }
+        .mkt-two {
+            background: #2C1F3D;
+            color: #CE93D8;
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-size: 11.5px;
+        }
+        .badge-buy {
+            background: rgba(255, 59, 48, 0.18);
+            color: #FF5252;
+            border: 1px solid rgba(255, 82, 82, 0.55);
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-weight: 700;
+            font-size: 12px;
+        }
+        .badge-sell {
+            background: rgba(0, 230, 118, 0.15);
+            color: #00E676;
+            border: 1px solid rgba(0, 230, 118, 0.5);
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-weight: 700;
+            font-size: 12px;
+        }
+        .num-up { color: #FF5252; font-weight: 700; }
+        .num-dn { color: #00E676; font-weight: 700; }
+        .num-eq { color: #CFD8DC; }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-# 內建常用追蹤券商清單（可於側邊欄自由切換）
+# 內建常用追蹤券商清單（看盤頁與分點選股共用）
 PRESET_BROKERS = {
     "台灣摩根士丹利（大摩）": "1470",
     "美商高盛（高盛）": "1480",
@@ -62,6 +158,15 @@ PRESET_BROKERS = {
     "凱基-台北": "9268",
     "元大": "9800",
     "富邦": "9600",
+}
+
+SCAN_SOURCES = {
+    "全市場整體外資（三大法人）": ("insti", "foreign"),
+    "全市場投信（三大法人）": ("insti", "trust"),
+    "特定分點：台灣摩根士丹利（大摩）": ("broker", "1470"),
+    "特定分點：美商高盛（高盛）": ("broker", "1480"),
+    "特定分點：新加坡商瑞銀": ("broker", "1650"),
+    "特定分點：摩根大通（小摩）": ("broker", "8440"),
 }
 
 SMA_CONFIG = [
@@ -81,9 +186,14 @@ HEADERS = {
 }
 
 
+# =====================================================================
+# 共用工具函式
+# =====================================================================
 def parse_tw_date(date_str: str) -> str | None:
-    """相容西元年 (2026/12/09)、民國年 (115/12/09) 與 7 碼民國年 (1151209)。"""
+    """相容西元年 (2026/12/09)、8碼西元 (20261209)、民國年 (115/12/09) 與 7 碼民國年 (1151209)。"""
     s = str(date_str).strip()
+    if re.fullmatch(r"\d{8}", s):
+        return f"{s[:4]}/{s[4:6]}/{s[6:8]}"
     if re.fullmatch(r"\d{7}", s):
         y, m, d = int(s[:3]) + 1911, int(s[3:5]), int(s[5:7])
         return f"{y:04d}/{m:02d}/{d:02d}"
@@ -101,17 +211,22 @@ def parse_tw_date(date_str: str) -> str | None:
 
 def safe_float(val) -> float | None:
     try:
-        s = str(val).replace(",", "").strip()
-        if not s or s in ("--", "-", "X0.00", "N/A"):
+        s = str(val).replace(",", "").replace("+", "").strip()
+        if not s or s in ("--", "-", "---", "X0.00", "N/A"):
             return None
         return float(s)
     except ValueError:
         return None
 
 
-@st.cache_data(ttl=43200, show_spinner=False)
+def safe_int(val) -> int:
+    f = safe_float(val)
+    return int(round(f)) if f is not None else 0
+
+
+@st.cache_data(ttl=14400, show_spinner=False)
 def fetch_tw_stock_directory() -> dict[str, dict]:
-    """一次取得全上市、上櫃股票中文名稱與官方最新交易日收盤資料。"""
+    """一次取得全上市、上櫃股票中文名稱、市場別與最新收盤價／漲跌幅。"""
     directory: dict[str, dict] = {}
 
     # 1. 上市 TWSE OpenAPI
@@ -126,6 +241,11 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
                 code = str(item.get("Code", "")).strip()
                 if not code:
                     continue
+                close_v = safe_float(item.get("ClosingPrice"))
+                chg_v = safe_float(item.get("Change"))
+                chg_pct = None
+                if close_v is not None and chg_v is not None and (close_v - chg_v) > 0:
+                    chg_pct = (chg_v / (close_v - chg_v)) * 100
                 directory[code] = {
                     "name": str(item.get("Name", "")).strip(),
                     "market": "TW",
@@ -133,7 +253,9 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
                     "open": safe_float(item.get("OpeningPrice")),
                     "high": safe_float(item.get("HighestPrice")),
                     "low": safe_float(item.get("LowestPrice")),
-                    "close": safe_float(item.get("ClosingPrice")),
+                    "close": close_v,
+                    "change": chg_v,
+                    "change_pct": chg_pct,
                     "volume": safe_float(item.get("TradeVolume")),
                 }
     except Exception:
@@ -151,6 +273,11 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
                 code = str(item.get("SecuritiesCompanyCode", "")).strip()
                 if not code:
                     continue
+                close_v = safe_float(item.get("Close"))
+                chg_v = safe_float(item.get("Change"))
+                chg_pct = None
+                if close_v is not None and chg_v is not None and (close_v - chg_v) > 0:
+                    chg_pct = (chg_v / (close_v - chg_v)) * 100
                 directory[code] = {
                     "name": str(item.get("CompanyName", "")).strip(),
                     "market": "TWO",
@@ -158,7 +285,9 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
                     "open": safe_float(item.get("Open")),
                     "high": safe_float(item.get("High")),
                     "low": safe_float(item.get("Low")),
-                    "close": safe_float(item.get("Close")),
+                    "close": close_v,
+                    "change": chg_v,
+                    "change_pct": chg_pct,
                     "volume": safe_float(item.get("TradingShares")),
                 }
     except Exception:
@@ -167,9 +296,11 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
     return directory
 
 
+# =====================================================================
+# 分頁 A：分點籌碼看盤（資料抓取與 ECharts 繪圖）
+# =====================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_twse_month_rows(stock_id: str, target_date: date) -> tuple[list[dict], str]:
-    """向證交所抓取指定月份的每日成交資訊，確保最新交易日完整不缺漏。"""
     ym_str = target_date.strftime("%Y%m01")
     url = f"https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date={ym_str}&stockNo={stock_id}"
     rows: list[dict] = []
@@ -182,7 +313,6 @@ def fetch_twse_month_rows(stock_id: str, target_date: date) -> tuple[list[dict],
         if data.get("stat") != "OK":
             return rows, stock_name
 
-        # 從標題「115年12月 2356 英業達 各日成交資訊」擷取中文名稱
         m = re.search(rf"{re.escape(stock_id)}\s+(\S+)", str(data.get("title", "")))
         if m:
             stock_name = m.group(1).strip()
@@ -212,16 +342,12 @@ def fetch_twse_month_rows(stock_id: str, target_date: date) -> tuple[list[dict],
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_price_data(stock_id: str, start_date: date, end_date: date) -> tuple[pd.DataFrame, str]:
-    """抓取還原日線並以 TWSE/TPEx 官方資料補齊最新交易日，同時計算均線與漲跌。"""
     directory = fetch_tw_stock_directory()
     info = directory.get(stock_id, {})
     stock_name = info.get("name", "")
 
-    # 預先多抓 420 天以確保 SMA240 年線完整
     fetch_start = start_date - timedelta(days=420)
     fetch_end = end_date + timedelta(days=5)
-
-    # 依市場別優先嘗試上市或上櫃代碼
     preferred_suffixes = (".TWO", ".TW") if info.get("market") == "TWO" else (".TW", ".TWO")
 
     df = pd.DataFrame()
@@ -247,7 +373,6 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date) -> tuple[p
     if df.empty:
         return pd.DataFrame(), stock_name
 
-    # 補齊可能尚未被 Yahoo Finance 更新的最近交易日（上市補當月、上櫃補最新收盤日）
     patch_rows: list[dict] = []
     if used_suffix == ".TW":
         twse_rows, twse_name = fetch_twse_month_rows(stock_id, end_date)
@@ -282,7 +407,6 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date) -> tuple[p
 
     df = df.drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
 
-    # 計算前日收盤、漲跌、漲跌幅、成交量（張）與各期均線
     df["PrevClose"] = df["Close"].shift(1)
     df["Change"] = df["Close"] - df["PrevClose"]
     df["ChangePct"] = (df["Change"] / df["PrevClose"]) * 100
@@ -292,7 +416,6 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date) -> tuple[p
         df[f"SMA{period}"] = df["Close"].rolling(period).mean()
         df[f"SMA{period}_dir"] = (df[f"SMA{period}"] >= df[f"SMA{period}"].shift(1)).astype(int)
 
-    # 切回使用者指定的統計區間
     mask = (df["Date"] >= pd.Timestamp(start_date)) & (df["Date"] <= pd.Timestamp(end_date))
     df = df.loc[mask].copy().reset_index(drop=True)
     df["date_str"] = df["Date"].dt.strftime("%Y/%m/%d")
@@ -304,7 +427,6 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date) -> tuple[p
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_broker_daily(stock_id: str, broker_id: str, start_date: date, end_date: date) -> tuple[pd.DataFrame, str]:
-    """向富邦個股分點明細頁抓取每日買賣超張數，同時備援擷取中文股票名稱。"""
     url = (
         "https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco0/zco0.djhtm"
         f"?A={stock_id}&BHID={broker_id}&b={broker_id}"
@@ -354,7 +476,6 @@ def render_xq_chart(
     price_df: pd.DataFrame,
     brokers_payload: list[dict],
 ) -> None:
-    """使用 Apache ECharts 渲染高度還原 XQ 風格的深色看盤介面與可拖曳「查價視窗」。"""
     records = []
     for _, r in price_df.iterrows():
         rec = {
@@ -421,24 +542,10 @@ def render_xq_chart(
     white-space: nowrap;
     overflow: hidden;
   }}
-  .top-left {{
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }}
-  .stock-title {{
-    color: #FFD54F;
-    font-weight: 700;
-    font-size: 15px;
-  }}
-  .tag-mode {{
-    color: #B0BEC5;
-    font-size: 13px;
-  }}
-  .date-txt {{
-    color: #FFFFFF;
-    font-weight: 700;
-  }}
+  .top-left {{ display: flex; align-items: center; gap: 10px; }}
+  .stock-title {{ color: #FFD54F; font-weight: 700; font-size: 15px; }}
+  .tag-mode {{ color: #B0BEC5; font-size: 13px; }}
+  .date-txt {{ color: #FFFFFF; font-weight: 700; }}
   .kv-lbl {{ color: #C5CAE9; margin-right: 2px; }}
   .val-up {{ color: #FF4444; font-weight: 700; }}
   .val-dn {{ color: #00E676; font-weight: 700; }}
@@ -453,7 +560,6 @@ def render_xq_chart(
     cursor: pointer;
   }}
   .btn-toggle:hover {{ background: #2D3648; }}
-
   .sma-bar {{
     height: 25px;
     background: #000000;
@@ -467,17 +573,8 @@ def render_xq_chart(
     overflow: hidden;
     white-space: nowrap;
   }}
-  .chart-area {{
-    position: relative;
-    width: 100%;
-    height: 850px;
-    background: #000000;
-  }}
-  #main-chart {{
-    width: 100%;
-    height: 100%;
-  }}
-  /* 各分點副圖頂部 XQ 狀態條 */
+  .chart-area {{ position: relative; width: 100%; height: 850px; background: #000000; }}
+  #main-chart {{ width: 100%; height: 100%; }}
   .broker-strip {{
     position: absolute;
     left: 0;
@@ -504,8 +601,6 @@ def render_xq_chart(
     border-radius: 2px;
   }}
   .b-stat {{ color: #D0D4DC; }}
-
-  /* XQ 風格可拖曳「查價」浮動視窗 */
   #inquiry-box {{
     position: absolute;
     top: 68px;
@@ -540,9 +635,7 @@ def render_xq_chart(
     cursor: pointer;
     border-radius: 2px;
   }}
-  .inq-body {{
-    padding: 4px 8px 6px 8px;
-  }}
+  .inq-body {{ padding: 4px 8px 6px 8px; }}
   .inq-row {{
     display: flex;
     justify-content: space-between;
@@ -553,11 +646,7 @@ def render_xq_chart(
   .inq-row:last-child {{ border-bottom: none; }}
   .inq-lbl {{ color: #CFD8DC; }}
   .inq-val {{ color: #FFFFFF; font-family: Consolas, monospace; font-weight: 700; }}
-  .inq-sep {{
-    height: 1px;
-    background: #454A54;
-    margin: 4px 0;
-  }}
+  .inq-sep {{ height: 1px; background: #454A54; margin: 4px 0; }}
   .inq-broker-grp {{
     border: 1px solid #7A2929;
     background: rgba(30, 12, 12, 0.35);
@@ -576,22 +665,16 @@ def render_xq_chart(
 </head>
 <body>
 <div class="wrapper">
-  <!-- 頂部主資訊列 -->
   <div class="top-header">
     <div class="top-left" id="top-info"></div>
     <button class="btn-toggle" id="toggle-inq-btn">隱藏 查價視窗</button>
   </div>
-  <!-- 均線資訊列 -->
   <div class="sma-bar" id="sma-bar"></div>
-
-  <!-- 主圖表與三個分點條 -->
   <div class="chart-area">
     <div id="main-chart"></div>
     <div class="broker-strip" id="strip-0" style="top: 326px;"></div>
     <div class="broker-strip" id="strip-1" style="top: 492px;"></div>
     <div class="broker-strip" id="strip-2" style="top: 658px;"></div>
-
-    <!-- XQ 查價浮動視窗 -->
     <div id="inquiry-box">
       <div class="inq-header" id="inq-drag-handle">
         <span>查價</span>
@@ -607,7 +690,6 @@ const PAYLOAD = {data_json};
 const records = PAYLOAD.records;
 const brokers = PAYLOAD.brokers;
 const smas = PAYLOAD.smas;
-
 const dates = records.map(r => r.date);
 const ohlc = records.map(r => [r.open, r.close, r.low, r.high]);
 
@@ -649,7 +731,6 @@ function updatePanels(idx) {{
   const chgSign = r.change > 0 ? "+" : "";
   const chgTxt = r.change === null ? "--" : `${{chgSign}}${{fmtNum(r.change)}} (${{chgSign}}${{fmtNum(r.changePct)}}%)`;
 
-  // 1. 頂部資訊列
   document.getElementById("top-info").innerHTML = `
     <span class="stock-title">${{PAYLOAD.stockName}}(${{PAYLOAD.stockId}})</span>
     <span class="tag-mode">還原日線圖</span>
@@ -662,30 +743,26 @@ function updatePanels(idx) {{
     <span class="${{chgCls}}">${{chgTxt}}</span>
   `;
 
-  // 2. 均線列
   document.getElementById("sma-bar").innerHTML = smas.map(s => {{
     const val = r.smas[s.period];
     const dir = r.smaDirs[s.period];
     return `<span style="color:${{s.color}}">SMA${{s.period}} ${{fmtNum(val)}}${{val !== null ? arrowHtml(dir === 1) : ""}}</span>`;
   }}).join("");
 
-  // 3. 三個分點副圖標題條
   brokers.forEach((b, i) => {{
     const net = b.net[idx];
     const cum = b.cum[idx];
     const netCls = net > 0 ? "val-up" : (net < 0 ? "val-dn" : "val-eq");
-    const cumArrow = net !== 0 ? arrowHtml(net > 0) : "";
-    const netArrow = net !== 0 ? arrowHtml(net > 0) : "";
+    const arrow = net !== 0 ? arrowHtml(net > 0) : "";
     document.getElementById(`strip-${{i}}`).innerHTML = `
       <span class="b-tag">分點進出</span>
       <span class="b-tag">追蹤券商</span>
       <span class="b-name">${{b.name}}</span>
-      <span class="b-stat">買賣超 <span class="${{netCls}}">${{fmtInt(net)}}</span>${{netArrow}} 張</span>
-      <span class="b-stat">累計買賣超 <span class="${{cum >= 0 ? 'val-up' : 'val-dn'}}">${{fmtInt(cum)}}</span>${{cumArrow}} 張</span>
+      <span class="b-stat">買賣超 <span class="${{netCls}}">${{fmtInt(net)}}</span>${{arrow}} 張</span>
+      <span class="b-stat">累計買賣超 <span class="${{cum >= 0 ? 'val-up' : 'val-dn'}}">${{fmtInt(cum)}}</span>${{arrow}} 張</span>
     `;
   }});
 
-  // 4. 查價浮動視窗
   const smaRows = smas.map(s => {{
     const val = r.smas[s.period];
     const dir = r.smaDirs[s.period];
@@ -731,9 +808,7 @@ function updatePanels(idx) {{
   `;
 }}
 
-// 初始化 ECharts（4 區同步子圖）
 const chart = echarts.init(document.getElementById("main-chart"), null, {{ renderer: "canvas" }});
-
 const series = [
   {{
     name: "K線",
@@ -741,12 +816,7 @@ const series = [
     xAxisIndex: 0,
     yAxisIndex: 0,
     data: ohlc,
-    itemStyle: {{
-      color: "#FF3B30",
-      color0: "#00E676",
-      borderColor: "#FF3B30",
-      borderColor0: "#00E676",
-    }},
+    itemStyle: {{ color: "#FF3B30", color0: "#00E676", borderColor: "#FF3B30", borderColor0: "#00E676" }},
     markPoint: {{
       symbol: "none",
       label: {{ color: "#FFFFFF", fontSize: 12, fontWeight: "bold", backgroundColor: "rgba(0,0,0,0.65)", padding: [1, 4] }},
@@ -767,7 +837,6 @@ smas.forEach(s => {{
     data: records.map(r => r.smas[s.period]),
     showSymbol: false,
     lineStyle: {{ color: s.color, width: 1.15 }},
-    smooth: false,
   }});
 }});
 
@@ -780,10 +849,7 @@ brokers.forEach((b, i) => {{
     type: "bar",
     xAxisIndex: gridIdx,
     yAxisIndex: barYIdx,
-    data: b.net.map(v => ({{
-      value: v,
-      itemStyle: {{ color: v >= 0 ? "#FF3B30" : "#00E676" }},
-    }})),
+    data: b.net.map(v => ({{ value: v, itemStyle: {{ color: v >= 0 ? "#FF3B30" : "#00E676" }} }})),
     barMaxWidth: 7,
     markLine: {{
       silent: true,
@@ -804,7 +870,7 @@ brokers.forEach((b, i) => {{
   }});
 }});
 
-const option = {{
+chart.setOption({{
   backgroundColor: "#000000",
   animation: false,
   axisPointer: {{
@@ -833,19 +899,9 @@ const option = {{
     boundaryGap: true,
     axisLine: {{ lineStyle: {{ color: "#444854" }} }},
     axisTick: {{ show: idx === 3 }},
-    axisLabel: {{
-      show: idx === 3,
-      color: "#CFD8DC",
-      fontSize: 11,
-    }},
+    axisLabel: {{ show: idx === 3, color: "#CFD8DC", fontSize: 11 }},
     splitLine: {{ show: true, lineStyle: {{ color: "#1C1E24", width: 1 }} }},
-    axisPointer: {{
-      label: {{
-        show: idx === 3,
-        backgroundColor: "#2962FF",
-        color: "#FFFFFF",
-      }},
-    }},
+    axisPointer: {{ label: {{ show: idx === 3, backgroundColor: "#2962FF", color: "#FFFFFF" }} }},
   }})),
   yAxis: [
     {{
@@ -856,87 +912,32 @@ const option = {{
       splitLine: {{ lineStyle: {{ color: "#221A1A" }} }},
       axisLine: {{ show: true, lineStyle: {{ color: "#444854" }} }},
     }},
-    // Broker 1 (Bar + Cum)
-    {{
-      gridIndex: 1,
-      position: "right",
-      scale: true,
-      splitNumber: 3,
-      axisLabel: {{ color: "#CFD8DC", fontSize: 11, formatter: axisKFormat }},
-      splitLine: {{ lineStyle: {{ color: "#1B1D24" }} }},
-      axisLine: {{ show: true, lineStyle: {{ color: "#444854" }} }},
-    }},
+    {{ gridIndex: 1, position: "right", scale: true, splitNumber: 3, axisLabel: {{ color: "#CFD8DC", fontSize: 11, formatter: axisKFormat }}, splitLine: {{ lineStyle: {{ color: "#1B1D24" }} }}, axisLine: {{ show: true, lineStyle: {{ color: "#444854" }} }} }},
     {{ gridIndex: 1, position: "left", scale: true, show: false }},
-    // Broker 2 (Bar + Cum)
-    {{
-      gridIndex: 2,
-      position: "right",
-      scale: true,
-      splitNumber: 3,
-      axisLabel: {{ color: "#CFD8DC", fontSize: 11, formatter: axisKFormat }},
-      splitLine: {{ lineStyle: {{ color: "#1B1D24" }} }},
-      axisLine: {{ show: true, lineStyle: {{ color: "#444854" }} }},
-    }},
+    {{ gridIndex: 2, position: "right", scale: true, splitNumber: 3, axisLabel: {{ color: "#CFD8DC", fontSize: 11, formatter: axisKFormat }}, splitLine: {{ lineStyle: {{ color: "#1B1D24" }} }}, axisLine: {{ show: true, lineStyle: {{ color: "#444854" }} }} }},
     {{ gridIndex: 2, position: "left", scale: true, show: false }},
-    // Broker 3 (Bar + Cum)
-    {{
-      gridIndex: 3,
-      position: "right",
-      scale: true,
-      splitNumber: 3,
-      axisLabel: {{ color: "#CFD8DC", fontSize: 11, formatter: axisKFormat }},
-      splitLine: {{ lineStyle: {{ color: "#1B1D24" }} }},
-      axisLine: {{ show: true, lineStyle: {{ color: "#444854" }} }},
-    }},
+    {{ gridIndex: 3, position: "right", scale: true, splitNumber: 3, axisLabel: {{ color: "#CFD8DC", fontSize: 11, formatter: axisKFormat }}, splitLine: {{ lineStyle: {{ color: "#1B1D24" }} }}, axisLine: {{ show: true, lineStyle: {{ color: "#444854" }} }} }},
     {{ gridIndex: 3, position: "left", scale: true, show: false }},
   ],
   dataZoom: [
-    {{
-      type: "inside",
-      xAxisIndex: [0, 1, 2, 3],
-      start: 0,
-      end: 100,
-    }},
-    {{
-      type: "slider",
-      xAxisIndex: [0, 1, 2, 3],
-      bottom: 4,
-      height: 18,
-      borderColor: "#333844",
-      backgroundColor: "#0D0F14",
-      fillerColor: "rgba(64, 196, 255, 0.2)",
-      textStyle: {{ color: "#CFD8DC", fontSize: 10 }},
-      start: 0,
-      end: 100,
-    }},
+    {{ type: "inside", xAxisIndex: [0, 1, 2, 3], start: 0, end: 100 }},
+    {{ type: "slider", xAxisIndex: [0, 1, 2, 3], bottom: 4, height: 18, borderColor: "#333844", backgroundColor: "#0D0F14", fillerColor: "rgba(64, 196, 255, 0.2)", textStyle: {{ color: "#CFD8DC", fontSize: 10 }}, start: 0, end: 100 }},
   ],
   series,
-}};
+}});
 
-chart.setOption(option);
-
-// 預設顯示最新一個交易日（最右側）
-if (records.length > 0) {{
-  updatePanels(records.length - 1);
-}}
-
-// 滑鼠移動時同步更新頂部列、分點條與查價視窗
+if (records.length > 0) updatePanels(records.length - 1);
 chart.on("updateAxisPointer", function (event) {{
   if (event.axesInfo && event.axesInfo.length > 0) {{
     const idx = event.axesInfo[0].value;
-    if (typeof idx === "number") {{
-      updatePanels(idx);
-    }}
+    if (typeof idx === "number") updatePanels(idx);
   }}
 }});
-
 window.addEventListener("resize", () => chart.resize());
 
-// 查價視窗顯示 / 隱藏切換
 const inqBox = document.getElementById("inquiry-box");
 const toggleBtn = document.getElementById("toggle-inq-btn");
 const closeBtn = document.getElementById("inq-close-btn");
-
 function setInqVisible(visible) {{
   inqBox.style.display = visible ? "block" : "none";
   toggleBtn.textContent = visible ? "隱藏 查價視窗" : "開啟 查價視窗";
@@ -944,10 +945,8 @@ function setInqVisible(visible) {{
 toggleBtn.addEventListener("click", () => setInqVisible(inqBox.style.display === "none"));
 closeBtn.addEventListener("click", () => setInqVisible(false));
 
-// 查價視窗自由拖曳功能
 const dragHandle = document.getElementById("inq-drag-handle");
 let isDragging = false, offsetX = 0, offsetY = 0;
-
 dragHandle.addEventListener("mousedown", (e) => {{
   isDragging = true;
   offsetX = e.clientX - inqBox.offsetLeft;
@@ -956,10 +955,8 @@ dragHandle.addEventListener("mousedown", (e) => {{
 document.addEventListener("mousemove", (e) => {{
   if (!isDragging) return;
   const parent = inqBox.parentElement;
-  let nextLeft = e.clientX - offsetX;
-  let nextTop = e.clientY - offsetY;
-  nextLeft = Math.max(0, Math.min(nextLeft, parent.clientWidth - inqBox.offsetWidth));
-  nextTop = Math.max(0, Math.min(nextTop, parent.clientHeight - inqBox.offsetHeight));
+  let nextLeft = Math.max(0, Math.min(e.clientX - offsetX, parent.clientWidth - inqBox.offsetWidth));
+  let nextTop = Math.max(0, Math.min(e.clientY - offsetY, parent.clientHeight - inqBox.offsetHeight));
   inqBox.style.left = nextLeft + "px";
   inqBox.style.top = nextTop + "px";
 }});
@@ -971,92 +968,37 @@ document.addEventListener("mouseup", () => {{ isDragging = false; }});
     components.html(html_code, height=920, scrolling=False)
 
 
-# ================= 側邊欄控制區 =================
-with st.sidebar:
-    st.markdown("### 籌碼看盤設定")
-    stock_id = st.text_input("股票代號", value="2356", max_chars=6).strip()
+# =====================================================================
+# 分頁 B：連買連賣選股（全市場三大法人 ＋ 特定外資分點排行）
+# =====================================================================
+def fetch_twse_t86_single(d: date) -> dict[str, dict]:
+    """抓取指定日期上市三大法人買賣超日報（回傳張數）。"""
+    url = f"https://www.twse.com.tw/rwd/zh/fund/T86?date={d.strftime('%Y%m%d')}&selectType=ALLBUT0999&response=json"
+    result: dict[str, dict] = {}
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=10)
+        if not r.ok:
+            return result
+        data = r.json()
+        if data.get("stat") != "OK" or not data.get("data"):
+            return result
 
-    today = date.today()
-    preset = st.selectbox("統計區間", ["近 3 個月", "近 6 個月", "近 1 年", "自訂日期"], index=1)
-    if preset == "近 3 個月":
-        start_date, end_date = today - timedelta(days=90), today
-    elif preset == "近 6 個月":
-        start_date, end_date = today - timedelta(days=180), today
-    elif preset == "近 1 年":
-        start_date, end_date = today - timedelta(days=365), today
-    else:
-        start_date = st.date_input("起始日期", value=today - timedelta(days=180))
-        end_date = st.date_input("結束日期", value=today)
+        fields = data.get("fields", [])
+        idx_f1, idx_f2, idx_it = 4, 7, 10
+        for i, f in enumerate(fields):
+            if "外陸資買賣超" in f:
+                idx_f1 = i
+            elif "外資自營商買賣超" in f:
+                idx_f2 = i
+            elif "投信買賣超" in f:
+                idx_it = i
 
-    st.markdown("---")
-    st.markdown("#### 追蹤分點設定")
-    broker_labels = list(PRESET_BROKERS.keys())
-    sel1 = st.selectbox("副圖 1 分點", broker_labels, index=0)
-    sel2 = st.selectbox("副圖 2 分點", broker_labels, index=1)
-    sel3 = st.selectbox("副圖 3 分點", broker_labels, index=3)
-
-    if st.button("清除快取並重新抓取", width="stretch"):
-        st.cache_data.clear()
-        st.rerun()
-
-# ================= 主畫面 =================
-if not stock_id:
-    st.info("請在左側輸入台股代號（例如 2356、3056、2330）。")
-    st.stop()
-
-selected_brokers = [
-    (sel1, PRESET_BROKERS[sel1]),
-    (sel2, PRESET_BROKERS[sel2]),
-    (sel3, PRESET_BROKERS[sel3]),
-]
-
-with st.spinner(f"正在抓取 {stock_id} 最新 K 線與三大分點籌碼..."):
-    price_df, stock_name = fetch_price_data(stock_id, start_date, end_date)
-    if price_df.empty:
-        st.error(f"找不到股票代號 `{stock_id}` 的行情資料，請確認代號是否正確。")
-        st.stop()
-
-    brokers_payload = []
-    aligned_tables = {}
-    for label, code in selected_brokers:
-        bdf, fallback_name = fetch_broker_daily(stock_id, code, start_date, end_date)
-        if not stock_name and fallback_name:
-            stock_name = fallback_name
-
-        merged = price_df[["date_str"]].merge(bdf, on="date_str", how="left").fillna(0)
-        merged["net"] = merged["net"].astype(int)
-        merged["cum_net"] = merged["net"].cumsum()
-
-        short_name = label.split("（")[0]
-        brokers_payload.append(
-            {
-                "name": label,
-                "shortName": short_name,
-                "code": code,
-                "net": merged["net"].tolist(),
-                "cum": merged["cum_net"].tolist(),
-            }
-        )
-        aligned_tables[short_name] = merged
-        time.sleep(0.25)
-
-render_xq_chart(stock_id, stock_name, price_df, brokers_payload)
-
-# 底部折疊明細表（方便核對每日開高低收與各分點進出）
-with st.expander("查看每日行情與分點籌碼明細表（由新到舊）"):
-    table = price_df[["date_str", "Open", "High", "Low", "Close", "VolLots"]].rename(
-        columns={
-            "date_str": "日期",
-            "Open": "開",
-            "High": "高",
-            "Low": "低",
-            "Close": "收",
-            "VolLots": "量(張)",
-        }
-    )
-    for col in ("開", "高", "低", "收"):
-        table[col] = table[col].round(2)
-    for short_name, mdf in aligned_tables.items():
-        table[f"{short_name}買賣超"] = mdf["net"].values
-        table[f"{short_name}累計"] = mdf["cum_net"].values
-    st.dataframe(table.iloc[::-1], width="stretch", hide_index=True)
+        for row in data["data"]:
+            if len(row) <= max(idx_f1, idx_f2, idx_it):
+                continue
+            code = str(row[0]).strip()
+            name = str(row[1]).strip()
+            if not code:
+                continue
+            f_shares = safe_int(row[idx_f1]) + safe_int(row[idx_f2])
+            it_shares = safe_
