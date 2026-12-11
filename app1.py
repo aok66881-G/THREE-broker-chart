@@ -4,8 +4,8 @@ import streamlit as st
 import common
 
 SCAN_SOURCES = {
-    "全市場整體外資（三大法人）": ("insti", "foreign"),
-    "全市場投信（三大法人，不為0）": ("insti", "trust"),
+    "全市場外資": ("insti", "foreign"),
+    "全市場投信": ("insti", "trust"),
     "特定分點：台灣摩根士丹利（大摩）": ("broker", "1470"),
     "特定分點：美商高盛（高盛）": ("broker", "1480"),
     "特定分點：新加坡商瑞銀": ("broker", "1650"),
