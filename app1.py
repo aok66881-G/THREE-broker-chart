@@ -43,12 +43,19 @@ def compute_streak_results(
         close_v = d_info.get("close")
         cum_amt = (cum_lots * close_v * 1000.0) if close_v is not None else None
         row = {
-            "code": code, "name": d_info.get("name") or item.get("name") or "",
+            "code": code,
+            "name": d_info.get("name") or item.get("name") or "",
             "market": "上市" if mkt == "TW" else ("上櫃" if mkt == "TWO" else "-"),
-            "close": close_v, "change_pct": d_info.get("change_pct"), "vol_lots": d_info.get("vol_lots"),
-            "streak": streak, "is_max_streak": streak == len(valid_dates),
-            "cum_lots": cum_lots, "abs_lots": abs(cum_lots),
-            "cum_amount": cum_amt, "abs_amount": abs(cum_amt) if cum_amt is not None else -1.0,
+            "capital_yi": d_info.get("capital_yi"),
+            "close": close_v,
+            "change_pct": d_info.get("change_pct"),
+            "vol_lots": d_info.get("vol_lots"),
+            "streak": streak,
+            "is_max_streak": streak == len(valid_dates),
+            "cum_lots": cum_lots,
+            "abs_lots": abs(cum_lots),
+            "cum_amount": cum_amt,
+            "abs_amount": abs(cum_amt) if cum_amt is not None else -1.0,
         }
         for i, d_str in enumerate(valid_dates[:5]):
             row[d_str] = daily_vals[i]
@@ -100,7 +107,17 @@ def render_page() -> None:
     kw = c1.text_input("快速篩選（輸入代號或股名）", value="", placeholder="例如 2330 或 台積電").strip()
     sort_opt = c2.selectbox(
         "排序方式",
-        ["累計金額（由大到小）", "累計張數（由大到小）", "連續天數（由多到少）", "日成交量（由大到小）", "漲跌幅（由高到低）", "最新收盤價（由高到低）", "股票代號（由小到大）"],
+        [
+            "累計金額（由大到小）",
+            "累計張數（由大到小）",
+            "連續天數（由多到少）",
+            "股本（由小到大）",
+            "股本（由大到小）",
+            "日成交量（由大到小）",
+            "漲跌幅（由高到低）",
+            "最新收盤價（由高到低）",
+            "股票代號（由小到大）",
+        ],
         index=0,
     )
     filtered = (
@@ -111,6 +128,8 @@ def render_page() -> None:
         "累計金額（由大到小）": (["abs_amount", "abs_lots"], [False, False]),
         "累計張數（由大到小）": (["abs_lots", "streak"], [False, False]),
         "連續天數（由多到少）": (["streak", "abs_amount"], [False, False]),
+        "股本（由小到大）": (["capital_yi"], [True]),
+        "股本（由大到小）": (["capital_yi"], [False]),
         "日成交量（由大到小）": (["vol_lots"], [False]),
         "漲跌幅（由高到低）": (["change_pct"], [False]),
         "最新收盤價（由高到低）": (["close"], [False]),
@@ -122,8 +141,9 @@ def render_page() -> None:
     with c3:
         st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
         exp = filtered.copy()
+        exp["股本(億)"] = exp["capital_yi"]
         exp["累計金額(萬元)"] = (exp["cum_amount"] / 1e4).round(1)
-        cols = ["code", "name", "market", "close", "change_pct", "vol_lots", "streak", "cum_lots", "累計金額(萬元)"] + [d for d in valid_dates[:5] if d in exp.columns]
+        cols = ["code", "name", "market", "股本(億)", "close", "change_pct", "vol_lots", "streak", "cum_lots", "累計金額(萬元)"] + [d for d in valid_dates[:5] if d in exp.columns]
         st.download_button(
             "匯出 CSV",
             exp[cols].to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"),
