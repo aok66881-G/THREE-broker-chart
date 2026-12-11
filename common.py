@@ -94,6 +94,15 @@ def apply_dark_theme() -> None:
                 background: rgba(0,230,118,0.15); color: #00E676; border: 1px solid rgba(0,230,118,0.5);
                 padding: 2px 8px; border-radius: 12px; font-weight: 700; font-size: 12px;
             }
+            .flag-on {
+                background: rgba(255,213,79,0.2); color: #FFD54F; border: 1px solid rgba(255,213,79,0.6);
+                padding: 1px 7px; border-radius: 10px; font-weight: 700; font-size: 12px;
+            }
+            .flag-turn {
+                background: rgba(255,82,82,0.22); color: #FF8A80; border: 1px solid rgba(255,82,82,0.65);
+                padding: 1px 7px; border-radius: 10px; font-weight: 700; font-size: 12px;
+            }
+            .flag-off { color: #5F6672; font-size: 12px; }
             .sub-days { color: #9AA0A6; font-size: 11.5px; font-weight: 400; margin-left: 3px; }
             .cap-val { color: #B0BEC5; }
             .num-up { color: #FF5252; font-weight: 700; }
@@ -125,7 +134,7 @@ def parse_tw_date(date_str: str) -> str | None:
 
 def safe_float(val) -> float | None:
     try:
-        s = str(val).replace(",", "").replace("+", "").strip()
+        s = str(val).replace(",", "").replace("+", "").replace("%", "").strip()
         return None if (not s or s in ("--", "-", "---", "X0.00", "N/A")) else float(s)
     except ValueError:
         return None
@@ -256,13 +265,14 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
 
 
 @st.cache_data(ttl=7200, show_spinner=False)
-def get_recent_trading_dates(max_days: int = 55) -> list[date]:
+def get_recent_trading_dates(max_days: int = 80) -> list[date]:
     td_set: set[date] = set()
     today = date.today()
+    lookback = max(140, int(max_days * 1.8))
     for ticker in ("^TWII", "2330.TW"):
         try:
             hist = yf.Ticker(ticker).history(
-                start=(today - timedelta(days=110)).strftime("%Y-%m-%d"),
+                start=(today - timedelta(days=lookback)).strftime("%Y-%m-%d"),
                 end=(today + timedelta(days=2)).strftime("%Y-%m-%d"),
             )
             if not hist.empty:
@@ -298,6 +308,9 @@ def pass_common_filters(code: str, mkt: str, dir_info: dict, market_filter: str,
     return True
 
 
+# =====================================================================
+# 全市場三大法人（外資、投信、自營商、合計）
+# =====================================================================
 def fetch_twse_t86_single(d: date) -> dict[str, dict]:
     result: dict[str, dict] = {}
     try:
@@ -309,13 +322,19 @@ def fetch_twse_t86_single(d: date) -> dict[str, dict]:
         idx_f1 = next((i for i, f in enumerate(fields) if "外陸資買賣超" in f), 4)
         idx_f2 = next((i for i, f in enumerate(fields) if "外資自營商買賣超" in f), 7)
         idx_it = next((i for i, f in enumerate(fields) if "投信買賣超" in f), 10)
+        idx_dl = next((i for i, f in enumerate(fields) if "自營商買賣超" in f and "外資" not in f and "自行" not in f and "避險" not in f), 11)
         for row in data["data"]:
-            if len(row) > max(idx_f1, idx_f2, idx_it) and str(row[0]).strip():
+            if len(row) > max(idx_f1, idx_f2, idx_it, idx_dl) and str(row[0]).strip():
+                f_lots = int(round((safe_int(row[idx_f1]) + safe_int(row[idx_f2])) / 1000.0))
+                t_lots = int(round(safe_int(row[idx_it]) / 1000.0))
+                d_lots = int(round(safe_int(row[idx_dl]) / 1000.0))
                 result[str(row[0]).strip()] = {
                     "name": str(row[1]).strip(),
                     "market": "TW",
-                    "foreign": int(round((safe_int(row[idx_f1]) + safe_int(row[idx_f2])) / 1000.0)),
-                    "trust": int(round(safe_int(row[idx_it]) / 1000.0)),
+                    "foreign": f_lots,
+                    "trust": t_lots,
+                    "dealer": d_lots,
+                    "total": f_lots + t_lots + d_lots,
                 }
     except Exception:
         pass
@@ -333,14 +352,30 @@ def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
             idx_f1 = next((i for i, f in enumerate(fields) if "外資及陸資(不含" in f and "買賣超" in f), 4)
             idx_f2 = next((i for i, f in enumerate(fields) if "外資自營商" in f and "買賣超" in f), 7)
             idx_it = next((i for i, f in enumerate(fields) if "投信" in f and "買賣超" in f), 13)
+            idx_dl = next((i for i, f in enumerate(fields) if "自營商" in f and "買賣超" in f and "外資" not in f and "自行" not in f and "避險" not in f), None)
+            idx_d1 = next((i for i, f in enumerate(fields) if "自行買賣" in f and "買賣超" in f), None)
+            idx_d2 = next((i for i, f in enumerate(fields) if "避險" in f and "買賣超" in f), None)
+
             for row in tables[0]["data"]:
                 if len(row) > idx_it and str(row[0]).strip():
                     f_sh = safe_int(row[idx_ft]) if (idx_ft is not None and len(row) > idx_ft) else (safe_int(row[idx_f1]) + safe_int(row[idx_f2]))
+                    t_sh = safe_int(row[idx_it])
+                    if idx_dl is not None and len(row) > idx_dl:
+                        d_sh = safe_int(row[idx_dl])
+                    elif idx_d1 is not None and idx_d2 is not None and len(row) > max(idx_d1, idx_d2):
+                        d_sh = safe_int(row[idx_d1]) + safe_int(row[idx_d2])
+                    else:
+                        d_sh = 0
+                    f_lots = int(round(f_sh / 1000.0))
+                    t_lots = int(round(t_sh / 1000.0))
+                    d_lots = int(round(d_sh / 1000.0))
                     result[str(row[0]).strip()] = {
                         "name": str(row[1]).strip(),
                         "market": "TWO",
-                        "foreign": int(round(f_sh / 1000.0)),
-                        "trust": int(round(safe_int(row[idx_it]) / 1000.0)),
+                        "foreign": f_lots,
+                        "trust": t_lots,
+                        "dealer": d_lots,
+                        "total": f_lots + t_lots + d_lots,
                     }
             if result:
                 return result
@@ -351,11 +386,16 @@ def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
         r = requests.get(f"https://www.tpex.org.tw/web/stock/3insti/daily_trade/3itrade_hedge_result.php?l=zh-tw&o=json&se=EW&t=D&d={roc_d}", headers=HEADERS, timeout=10)
         for row in (r.json().get("aaData", []) if r.ok else []):
             if len(row) > 13 and str(row[0]).strip():
+                f_lots = int(round(safe_int(row[10]) / 1000.0))
+                t_lots = int(round(safe_int(row[13]) / 1000.0))
+                d_lots = int(round(safe_int(row[22]) / 1000.0)) if len(row) > 22 else 0
                 result[str(row[0]).strip()] = {
                     "name": str(row[1]).strip(),
                     "market": "TWO",
-                    "foreign": int(round(safe_int(row[10]) / 1000.0)),
-                    "trust": int(round(safe_int(row[13]) / 1000.0)),
+                    "foreign": f_lots,
+                    "trust": t_lots,
+                    "dealer": d_lots,
+                    "total": f_lots + t_lots + d_lots,
                 }
     except Exception:
         pass
@@ -363,7 +403,7 @@ def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
 
 
 @st.cache_data(ttl=14400, show_spinner=False)
-def fetch_insti_day_cached(d_iso: str) -> dict[str, dict]:
+def _fetch_insti_day_cached_v2(d_iso: str) -> dict[str, dict]:
     d = date.fromisoformat(d_iso)
     with ThreadPoolExecutor(max_workers=2) as ex:
         tw, two = ex.submit(fetch_twse_t86_single, d).result(), ex.submit(fetch_tpex_insti_single, d).result()
@@ -371,11 +411,15 @@ def fetch_insti_day_cached(d_iso: str) -> dict[str, dict]:
     return {**tw, **two}
 
 
+def fetch_insti_day_cached(d_iso: str) -> dict[str, dict]:
+    return _fetch_insti_day_cached_v2(d_iso)
+
+
 def load_insti_history(target_days: int) -> tuple[list[str], dict[str, dict[str, dict]]]:
     valid_dates, history = [], {}
-    pb = st.progress(0.0, text=f"正在載入近 {target_days} 個交易日法人資料...")
+    pb = st.progress(0.0, text=f"正在載入近 {target_days} 個交易日三大法人資料...")
     try:
-        for d in get_recent_trading_dates(max_days=target_days + 12):
+        for d in get_recent_trading_dates(max_days=target_days + 18):
             if len(valid_dates) >= target_days:
                 break
             day_map = fetch_insti_day_cached(d.isoformat())
@@ -383,12 +427,85 @@ def load_insti_history(target_days: int) -> tuple[list[str], dict[str, dict[str,
                 d_str = d.strftime("%Y/%m/%d")
                 valid_dates.append(d_str)
                 history[d_str] = day_map
-                pb.progress(min(len(valid_dates) / target_days, 1.0), text=f"載入全市場法人資料：{len(valid_dates)} / {target_days} 交易日（最新 {valid_dates[0]}）")
+                pb.progress(min(len(valid_dates) / target_days, 1.0), text=f"載入全市場三大法人：{len(valid_dates)} / {target_days} 交易日（最新 {valid_dates[0]}）")
     finally:
         pb.empty()
     return valid_dates, history
 
 
+# =====================================================================
+# 全市場外資持股比率（證交所 MI_QFIIS ＋ 櫃買 insti/qfii）
+# =====================================================================
+def _fetch_twse_qfiis_single(d: date) -> dict[str, float]:
+    result: dict[str, float] = {}
+    try:
+        url = f"https://www.twse.com.tw/rwd/zh/fund/MI_QFIIS?date={d.strftime('%Y%m%d')}&selectType=ALLBUT0999&response=json"
+        r = requests.get(url, headers=HEADERS, timeout=12)
+        data = r.json() if r.ok else {}
+        if data.get("stat") != "OK" or not data.get("data"):
+            return result
+        fields = data.get("fields", [])
+        idx_code = next((i for i, f in enumerate(fields) if "代號" in f), 0)
+        idx_pct = next((i for i, f in enumerate(fields) if ("持股比率" in f or "持股比例" in f) and "上限" not in f and "尚可" not in f), 7)
+        for row in data["data"]:
+            if len(row) > max(idx_code, idx_pct):
+                code = str(row[idx_code]).strip()
+                pct = safe_float(row[idx_pct])
+                if code and pct is not None:
+                    result[code] = pct
+    except Exception:
+        pass
+    return result
+
+
+def _fetch_tpex_qfii_single(d: date) -> dict[str, float]:
+    result: dict[str, float] = {}
+    try:
+        url = f"https://www.tpex.org.tw/www/zh-tw/insti/qfii?date={d.strftime('%Y/%m/%d')}&response=json"
+        r = requests.get(url, headers=HEADERS, timeout=12)
+        tables = (r.json().get("tables", []) if r.ok else [])
+        if tables and tables[0].get("data"):
+            fields = tables[0].get("fields", [])
+            idx_code = next((i for i, f in enumerate(fields) if "代號" in f), 1 if (fields and "排行" in fields[0]) else 0)
+            idx_pct = next((i for i, f in enumerate(fields) if ("持股比率" in f or "持股比例" in f) and "上限" not in f and "尚可" not in f), 7)
+            for row in tables[0]["data"]:
+                if len(row) > max(idx_code, idx_pct):
+                    code = str(row[idx_code]).strip()
+                    pct = safe_float(row[idx_pct])
+                    if code and pct is not None:
+                        result[code] = pct
+            if result:
+                return result
+    except Exception:
+        pass
+    try:
+        roc_d = f"{d.year - 1911}/{d.month:02d}/{d.day:02d}"
+        url_old = f"https://www.tpex.org.tw/web/stock/3insti/qfii/qfii_result.php?l=zh-tw&o=json&d={roc_d}"
+        r = requests.get(url_old, headers=HEADERS, timeout=12)
+        for row in (r.json().get("aaData", []) if r.ok else []):
+            if len(row) > 7:
+                code = str(row[1]).strip()
+                pct = safe_float(row[7])
+                if code and pct is not None:
+                    result[code] = pct
+    except Exception:
+        pass
+    return result
+
+
+@st.cache_data(ttl=14400, show_spinner=False)
+def fetch_foreign_holding_day(d_iso: str) -> dict[str, float]:
+    """抓取指定日期全上市櫃外資持股比率（%），採單日快取。"""
+    d = date.fromisoformat(d_iso)
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        tw, two = ex.submit(_fetch_twse_qfiis_single, d).result(), ex.submit(_fetch_tpex_qfii_single, d).result()
+    time.sleep(0.15)
+    return {**tw, **two}
+
+
+# =====================================================================
+# 富邦分點排行 & 個股區間主力買賣超（方案 B 補抓用）
+# =====================================================================
 def parse_stock_cell(td) -> tuple[str, str] | None:
     m_js = re.search(r"GenLink2stk\s*\(\s*['\"][A-Za-z]*(\d{4,6}[A-Za-z]?)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)", str(td))
     if m_js:
@@ -453,6 +570,41 @@ def load_broker_rank_history(broker_id: str, target_days: int = 10) -> tuple[lis
     finally:
         pb.empty()
     return valid_dates, history
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_fubon_stock_main_force(stock_id: str, start_iso: str, end_iso: str) -> int | None:
+    """抓取富邦 zco.djhtm 指定區間的『合計買超張數 － 合計賣超張數』（即主力買賣超張數）。"""
+    sd, ed = date.fromisoformat(start_iso), date.fromisoformat(end_iso)
+    url = f"https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco.djhtm?a={stock_id}&e={sd.year}-{sd.month}-{sd.day}&f={ed.year}-{ed.month}-{ed.day}"
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=12)
+        resp.encoding = "cp950"
+        if not resp.ok:
+            return None
+    except requests.RequestException:
+        return None
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    buy_tot, sell_tot = None, None
+    for tr in soup.find_all("tr"):
+        cells = [td.get_text(strip=True) for td in tr.find_all("td")]
+        for i, txt in enumerate(cells):
+            if "合計買超張數" in txt and i + 1 < len(cells):
+                buy_tot = safe_int(cells[i + 1])
+            elif "合計賣超張數" in txt and i + 1 < len(cells):
+                sell_tot = safe_int(cells[i + 1])
+
+    if buy_tot is None or sell_tot is None:
+        full_txt = soup.get_text(" ", strip=True)
+        m_b = re.search(r"合計買超張數\s*([\d,]+)", full_txt)
+        m_s = re.search(r"合計賣超張數\s*([\d,]+)", full_txt)
+        if m_b and m_s:
+            buy_tot, sell_tot = safe_int(m_b.group(1)), safe_int(m_s.group(1))
+
+    if buy_tot is not None and sell_tot is not None:
+        return buy_tot - sell_tot
+    return None
 
 
 def render_scan_table(df: pd.DataFrame, mode: str, source_type: str, metric_key: str, is_buy: bool, valid_dates: list[str], period_n: int = 10) -> None:
