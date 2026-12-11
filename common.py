@@ -95,6 +95,7 @@ def apply_dark_theme() -> None:
                 padding: 2px 8px; border-radius: 12px; font-weight: 700; font-size: 12px;
             }
             .sub-days { color: #9AA0A6; font-size: 11.5px; font-weight: 400; margin-left: 3px; }
+            .cap-val { color: #B0BEC5; }
             .num-up { color: #FF5252; font-weight: 700; }
             .num-dn { color: #00E676; font-weight: 700; }
             .num-eq { color: #CFD8DC; }
@@ -175,16 +176,57 @@ def fetch_json_safe(url: str, timeout: int = 12) -> list:
     return []
 
 
+def _extract_capital_yi(item: dict) -> float | None:
+    """從上市(t187ap03_L)或上櫃(mopsfin_t187ap03_O)基本資料擷取實收資本額並換算為億元。"""
+    for k in ("實收資本額", "Paidin.Capital.NTDollars", "PaidInCapital", "Paid-in Capital", "PaidInCapitalNTDollars"):
+        if k in item:
+            v = safe_float(item.get(k))
+            if v is not None and v > 0:
+                return round(v / 1e8, 2)
+    for k, raw_v in item.items():
+        kl = k.lower()
+        if "實收資本" in k or ("capital" in kl and "paid" in kl) or (
+            "capital" in kl and not any(x in kl for x in ("par", "share", "rate", "ratio"))
+        ):
+            v = safe_float(raw_v)
+            if v is not None and v > 0:
+                return round(v / 1e8, 2)
+    return None
+
+
 @st.cache_data(ttl=14400, show_spinner=False)
-def fetch_tw_stock_directory() -> dict[str, dict]:
-    """一次取得全上市、上櫃股票中文名稱、市場別、最新收盤價、漲跌幅與日成交量（張）。"""
+def _fetch_tw_stock_directory_v2() -> dict[str, dict]:
+    """並行取得全上市櫃收盤行情與公司實收資本額（股本／億元）。"""
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_tw_px = ex.submit(fetch_json_safe, "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", 10)
+        f_two_px = ex.submit(fetch_json_safe, "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes", 10)
+        f_tw_cap = ex.submit(fetch_json_safe, "https://openapi.twse.com.tw/v1/opendata/t187ap03_L", 12)
+        f_two_cap = ex.submit(fetch_json_safe, "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O", 12)
+        tw_px_rows, two_px_rows = f_tw_px.result(), f_two_px.result()
+        tw_cap_rows, two_cap_rows = f_tw_cap.result(), f_two_cap.result()
+
+    cap_map: dict[str, float] = {}
+    for rows in (tw_cap_rows, two_cap_rows):
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            code = next(
+                (str(item[k]).strip() for k in ("公司代號", "SecuritiesCompanyCode", "Code") if item.get(k)),
+                "",
+            )
+            if not code:
+                continue
+            cap_yi = _extract_capital_yi(item)
+            if cap_yi is not None:
+                cap_map[code] = cap_yi
+
     directory: dict[str, dict] = {}
     sources = [
-        ("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL", "TW", "Code", "Name", "OpeningPrice", "HighestPrice", "LowestPrice", "ClosingPrice", "Change", "TradeVolume"),
-        ("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes", "TWO", "SecuritiesCompanyCode", "CompanyName", "Open", "High", "Low", "Close", "Change", "TradingShares"),
+        (tw_px_rows, "TW", "Code", "Name", "OpeningPrice", "HighestPrice", "LowestPrice", "ClosingPrice", "Change", "TradeVolume"),
+        (two_px_rows, "TWO", "SecuritiesCompanyCode", "CompanyName", "Open", "High", "Low", "Close", "Change", "TradingShares"),
     ]
-    for url, mkt, k_code, k_name, k_o, k_h, k_l, k_c, k_chg, k_vol in sources:
-        for item in fetch_json_safe(url, timeout=10):
+    for rows, mkt, k_code, k_name, k_o, k_h, k_l, k_c, k_chg, k_vol in sources:
+        for item in rows:
             if not isinstance(item, dict):
                 continue
             code = str(item.get(k_code, "")).strip()
@@ -193,12 +235,24 @@ def fetch_tw_stock_directory() -> dict[str, dict]:
             close_v, chg_v, vol_sh = safe_float(item.get(k_c)), safe_float(item.get(k_chg)), safe_float(item.get(k_vol))
             chg_pct = (chg_v / (close_v - chg_v)) * 100 if (close_v is not None and chg_v is not None and (close_v - chg_v) > 0) else None
             directory[code] = {
-                "name": str(item.get(k_name, "")).strip(), "market": mkt, "date_str": parse_tw_date(item.get("Date", "")),
-                "open": safe_float(item.get(k_o)), "high": safe_float(item.get(k_h)), "low": safe_float(item.get(k_l)),
-                "close": close_v, "change": chg_v, "change_pct": chg_pct,
-                "volume": vol_sh, "vol_lots": int(round(vol_sh / 1000.0)) if vol_sh is not None else None,
+                "name": str(item.get(k_name, "")).strip(),
+                "market": mkt,
+                "capital_yi": cap_map.get(code),
+                "date_str": parse_tw_date(item.get("Date", "")),
+                "open": safe_float(item.get(k_o)),
+                "high": safe_float(item.get(k_h)),
+                "low": safe_float(item.get(k_l)),
+                "close": close_v,
+                "change": chg_v,
+                "change_pct": chg_pct,
+                "volume": vol_sh,
+                "vol_lots": int(round(vol_sh / 1000.0)) if vol_sh is not None else None,
             }
     return directory
+
+
+def fetch_tw_stock_directory() -> dict[str, dict]:
+    return _fetch_tw_stock_directory_v2()
 
 
 @st.cache_data(ttl=7200, show_spinner=False)
@@ -207,7 +261,10 @@ def get_recent_trading_dates(max_days: int = 55) -> list[date]:
     today = date.today()
     for ticker in ("^TWII", "2330.TW"):
         try:
-            hist = yf.Ticker(ticker).history(start=(today - timedelta(days=110)).strftime("%Y-%m-%d"), end=(today + timedelta(days=2)).strftime("%Y-%m-%d"))
+            hist = yf.Ticker(ticker).history(
+                start=(today - timedelta(days=110)).strftime("%Y-%m-%d"),
+                end=(today + timedelta(days=2)).strftime("%Y-%m-%d"),
+            )
             if not hist.empty:
                 td_set.update(pd.Timestamp(ts).tz_localize(None).date() for ts in hist.index)
                 break
@@ -255,7 +312,8 @@ def fetch_twse_t86_single(d: date) -> dict[str, dict]:
         for row in data["data"]:
             if len(row) > max(idx_f1, idx_f2, idx_it) and str(row[0]).strip():
                 result[str(row[0]).strip()] = {
-                    "name": str(row[1]).strip(), "market": "TW",
+                    "name": str(row[1]).strip(),
+                    "market": "TW",
                     "foreign": int(round((safe_int(row[idx_f1]) + safe_int(row[idx_f2])) / 1000.0)),
                     "trust": int(round(safe_int(row[idx_it]) / 1000.0)),
                 }
@@ -278,7 +336,12 @@ def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
             for row in tables[0]["data"]:
                 if len(row) > idx_it and str(row[0]).strip():
                     f_sh = safe_int(row[idx_ft]) if (idx_ft is not None and len(row) > idx_ft) else (safe_int(row[idx_f1]) + safe_int(row[idx_f2]))
-                    result[str(row[0]).strip()] = {"name": str(row[1]).strip(), "market": "TWO", "foreign": int(round(f_sh / 1000.0)), "trust": int(round(safe_int(row[idx_it]) / 1000.0))}
+                    result[str(row[0]).strip()] = {
+                        "name": str(row[1]).strip(),
+                        "market": "TWO",
+                        "foreign": int(round(f_sh / 1000.0)),
+                        "trust": int(round(safe_int(row[idx_it]) / 1000.0)),
+                    }
             if result:
                 return result
     except Exception:
@@ -288,7 +351,12 @@ def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
         r = requests.get(f"https://www.tpex.org.tw/web/stock/3insti/daily_trade/3itrade_hedge_result.php?l=zh-tw&o=json&se=EW&t=D&d={roc_d}", headers=HEADERS, timeout=10)
         for row in (r.json().get("aaData", []) if r.ok else []):
             if len(row) > 13 and str(row[0]).strip():
-                result[str(row[0]).strip()] = {"name": str(row[1]).strip(), "market": "TWO", "foreign": int(round(safe_int(row[10]) / 1000.0)), "trust": int(round(safe_int(row[13]) / 1000.0))}
+                result[str(row[0]).strip()] = {
+                    "name": str(row[1]).strip(),
+                    "market": "TWO",
+                    "foreign": int(round(safe_int(row[10]) / 1000.0)),
+                    "trust": int(round(safe_int(row[13]) / 1000.0)),
+                }
     except Exception:
         pass
     return result
@@ -305,7 +373,7 @@ def fetch_insti_day_cached(d_iso: str) -> dict[str, dict]:
 
 def load_insti_history(target_days: int) -> tuple[list[str], dict[str, dict[str, dict]]]:
     valid_dates, history = [], {}
-    pb = st.progress(0.0, text=f"正在載入近 {target_days} 個交易日三大法人資料...")
+    pb = st.progress(0.0, text=f"正在載入近 {target_days} 個交易日法人資料...")
     try:
         for d in get_recent_trading_dates(max_days=target_days + 12):
             if len(valid_dates) >= target_days:
@@ -315,7 +383,7 @@ def load_insti_history(target_days: int) -> tuple[list[str], dict[str, dict[str,
                 d_str = d.strftime("%Y/%m/%d")
                 valid_dates.append(d_str)
                 history[d_str] = day_map
-                pb.progress(min(len(valid_dates) / target_days, 1.0), text=f"載入全市場三大法人：{len(valid_dates)} / {target_days} 交易日（最新 {valid_dates[0]}）")
+                pb.progress(min(len(valid_dates) / target_days, 1.0), text=f"載入全市場法人資料：{len(valid_dates)} / {target_days} 交易日（最新 {valid_dates[0]}）")
     finally:
         pb.empty()
     return valid_dates, history
@@ -388,7 +456,7 @@ def load_broker_rank_history(broker_id: str, target_days: int = 10) -> tuple[lis
 
 
 def render_scan_table(df: pd.DataFrame, mode: str, source_type: str, metric_key: str, is_buy: bool, valid_dates: list[str], period_n: int = 10) -> None:
-    """app1 與 app2 共用的深色選股結果表格（點擊股票開新分頁進入看盤頁）。"""
+    """app1 與 app2 共用的深色選股結果表格（於市場與最新收盤之間顯示股本）。"""
     is_streak = mode == "streak"
     is_broker_dc = (not is_streak) and (source_type == "broker")
     is_both_dc = (not is_streak) and (source_type == "insti") and (metric_key == "both")
@@ -406,6 +474,8 @@ def render_scan_table(df: pd.DataFrame, mode: str, source_type: str, metric_key:
     rows_html = []
     for _, r in df.iterrows():
         code, name, mkt = html_lib.escape(str(r["code"])), html_lib.escape(str(r["name"])), r["market"]
+        cap_v = r.get("capital_yi", None)
+        cap_str = f"{float(cap_v):,.2f}" if pd.notna(cap_v) else "--"
         close_str = f"{r['close']:.2f}" if pd.notna(r["close"]) else "--"
         pct = float(r["change_pct"]) if pd.notna(r["change_pct"]) else None
         pct_cls, pct_str = ("num-up" if pct > 0 else ("num-dn" if pct < 0 else "num-eq"), f"{pct:+.2f}%") if pct is not None else ("num-eq", "--")
@@ -433,6 +503,7 @@ def render_scan_table(df: pd.DataFrame, mode: str, source_type: str, metric_key:
         rows_html.append(
             f'<tr><td class="left"><a href="?stock={code}" target="_blank" class="stk-link">{code} {name}</a></td>'
             f'<td class="center"><span class="{"mkt-tw" if mkt == "上市" else "mkt-two"}">{mkt}</span></td>'
+            f'<td class="cap-val">{cap_str}</td>'
             f'<td>{close_str}</td><td class="{pct_cls}">{pct_str}</td><td>{vol_str}</td>{extra_tds}'
             f'<td class="{"num-up" if cl > 0 else ("num-dn" if cl < 0 else "num-eq")}">{cl:+,}</td>'
             f'<td class="{ca_cls}">{format_twd_amount(ca)}</td>{day_tds}</tr>'
@@ -441,7 +512,7 @@ def render_scan_table(df: pd.DataFrame, mode: str, source_type: str, metric_key:
     th_days = "".join(f"<th>{d[5:]}</th>" for d in disp_dates)
     st.markdown(
         f'<div class="scan-table-wrap"><table class="scan-table"><thead><tr>'
-        f'<th class="left">股票（點擊開新分頁看圖）</th><th class="center">市場</th><th>最新收盤</th><th>漲跌幅</th><th>成交量(張)</th>'
+        f'<th class="left">股票（點擊開新分頁看圖）</th><th class="center">市場</th><th>股本(億)</th><th>最新收盤</th><th>漲跌幅</th><th>成交量(張)</th>'
         f'{extra_ths}<th>{lots_hdr}</th><th>累計金額(估)</th>{th_days}</tr></thead>'
         f'<tbody>{"".join(rows_html)}</tbody></table></div>',
         unsafe_allow_html=True,
