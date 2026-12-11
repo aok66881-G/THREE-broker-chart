@@ -60,12 +60,24 @@ st.markdown(
             margin-bottom: 10px;
             font-weight: 700;
         }
+        .broker-meta {
+            color: #9AA0A6 !important;
+            font-size: 11.5px;
+            margin-top: -6px;
+            margin-bottom: 8px;
+        }
         .subplot-label {
             color: #90CAF9 !important;
             font-size: 13px;
             font-weight: 700;
             margin-top: 8px;
             margin-bottom: 2px;
+        }
+        .subplot-cnt {
+            color: #9AA0A6 !important;
+            font-size: 11.5px;
+            font-weight: 400;
+            margin-left: 4px;
         }
         .sum-hint {
             background: rgba(255, 213, 79, 0.1);
@@ -184,7 +196,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# 常用總公司保底清單（當外部券商清單暫時無回應時備援）
+# 常用總公司保底清單（當外部接口暫時異常時備援）
 FALLBACK_FIRMS = [
     ("1470", "台灣摩根士丹利"),
     ("1480", "美商高盛"),
@@ -315,7 +327,7 @@ def format_twd_amount(amount_twd: float | None) -> str:
 
 
 def decode_fubon_code(raw_code: str) -> str:
-    """將富邦 16 碼十六進位編碼（如 0036003100360041）還原為可讀代碼（如 616A）。"""
+    """將富邦 16 碼十六進位編碼（如 0038003800340041）還原為可讀代碼（如 884A）。"""
     s = str(raw_code).strip()
     if len(s) == 16 and re.fullmatch(r"(?:00[0-9A-Fa-f]{2}){4}", s):
         try:
@@ -325,16 +337,57 @@ def decode_fubon_code(raw_code: str) -> str:
     return s
 
 
-def encode_fubon_code(code: str) -> str:
-    """將含英文字母的分點代碼（如 616A、9A9P）轉為富邦 DJ 查詢參數格式。"""
+def encode_fubon_code(code: str, preserve_case: bool = True) -> str:
+    """將含英文字母的分點代碼（如 884A、9A9g）轉為富邦 DJ 16 碼查詢格式；純數字維持原樣。"""
     s = str(code).strip()
     if re.fullmatch(r"\d{4}", s):
         return s
     if len(s) == 16 and re.fullmatch(r"(?:00[0-9A-Fa-f]{2}){4}", s):
         return s
     if re.fullmatch(r"[0-9A-Za-z]{4}", s):
-        return "".join(f"{ord(ch):04X}" for ch in s.upper())
+        target = s if preserve_case else s.upper()
+        return "".join(f"{ord(ch):04X}" for ch in target)
     return s
+
+
+def clean_broker_name(raw_name: str) -> str:
+    """整理券商與分點名稱（去除多餘空格與冗長公司全銜）。"""
+    s = str(raw_name).strip().replace(" ", "").replace(" ", "")
+    m = re.match(r"^(.+?)(?:綜合)?證券(?:股份)?有限公司(.+?)(?:分公司)?$", s)
+    if m:
+        firm_part = m.group(1).strip()
+        branch_part = m.group(2).strip()
+        return f"{firm_part}-{branch_part}" if branch_part else firm_part
+    s = re.sub(r"(?:綜合)?證券(?:股份)?有限公司$", "", s)
+    s = re.sub(r"(?:股份)?有限公司$", "", s)
+    return s.strip()
+
+
+def _extract_code_name_from_dict(item: dict) -> tuple[str, str]:
+    """相容證交所 OpenAPI 英文欄位（Code/Name）與中文欄位（證券商代號/證券商名稱）。"""
+    code = ""
+    name = ""
+    for k in ("Code", "code", "證券商代號", "券商代號", "分公司代號"):
+        if item.get(k):
+            code = str(item[k]).strip()
+            break
+    if not code:
+        for k, v in item.items():
+            if v and ("code" in k.lower() or "代號" in k):
+                code = str(v).strip()
+                break
+
+    for k in ("Name", "name", "證券商名稱", "券商名稱", "分公司名稱"):
+        if item.get(k):
+            name = str(item[k]).strip()
+            break
+    if not name:
+        for k, v in item.items():
+            if v and ("name" in k.lower() or "名稱" in k):
+                name = str(v).strip()
+                break
+
+    return code, clean_broker_name(name)
 
 
 @st.cache_data(ttl=14400, show_spinner=False)
@@ -419,7 +472,6 @@ def resolve_stock_input(query: str, directory: dict[str, dict]) -> tuple[str, st
     if not q:
         return "", "", []
 
-    # 若輸入格式為「3090 日電貿」則取出代號
     m_lead = re.match(r"^(\d{4,6}[A-Za-z]?)\s+(.+)$", q)
     if m_lead:
         code = m_lead.group(1).upper()
@@ -428,20 +480,16 @@ def resolve_stock_input(query: str, directory: dict[str, dict]) -> tuple[str, st
 
     q_up = q.upper()
 
-    # 1. 代號完全符合
     if q_up in directory:
         return q_up, directory[q_up].get("name", ""), [(q_up, directory[q_up].get("name", ""))]
 
-    # 2. 若為純代號格式但不在清單（例如新掛牌或興櫃），直接放行查詢
     if re.fullmatch(r"\d{4,6}[A-Za-z]?", q_up):
         return q_up, "", [(q_up, "")]
 
-    # 3. 股名完全符合
     for code, info in directory.items():
         if info.get("name", "").strip().upper() == q_up:
             return code, info["name"], [(code, info["name"])]
 
-    # 4. 股名或代號模糊比對（開頭符合者排前面）
     matches: list[tuple[int, str, str]] = []
     for code, info in directory.items():
         name = info.get("name", "").strip()
@@ -460,205 +508,149 @@ def resolve_stock_input(query: str, directory: dict[str, dict]) -> tuple[str, st
 
 
 # =====================================================================
-# 全台券商與詳細分點清單（結合富邦原生表單 ＋ 證交所官方全據點目錄）
+# 全台券商總公司 ＋ 詳細分點完整清單（串接證交所官方雙 OpenAPI）
 # =====================================================================
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_twse_all_branches() -> dict[str, list[dict]]:
-    """向證交所取得全台所有證券商總公司與各分點官方名單，依總公司名稱分組。"""
-    grouped: dict[str, list[dict]] = {}
-    urls = [
-        "https://www.twse.com.tw/rwd/zh/brokerService/brokerList?response=json",
-        "https://www.twse.com.tw/brokerService/brokerList?response=json",
-    ]
-    rows = []
-    for url in urls:
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=10)
-            if r.ok:
-                data = r.json()
-                rows = data.get("data", [])
-                if rows:
-                    break
-        except Exception:
-            continue
-
-    for row in rows:
-        if len(row) < 2:
-            continue
-        code = str(row[0]).strip().upper()
-        name = str(row[1]).strip()
-        if not code or not name or len(code) != 4:
-            continue
-        firm_base = name.split("-")[0].strip()
-        grouped.setdefault(firm_base, []).append(
-            {
-                "display_code": code,
-                "param_code": encode_fubon_code(code),
-                "name": name,
-            }
-        )
-
-    return grouped
-
-
-def _extract_selects_from_fubon_html(html_text: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """從富邦 zgb0.djhtm 擷取「券商總公司」與「該券商旗下詳細分點」下拉選項。"""
-    soup = BeautifulSoup(html_text, "html.parser")
-    selects = soup.find_all("select")
-    firm_opts: list[tuple[str, str]] = []
-    branch_opts: list[tuple[str, str]] = []
-
-    firm_idx = -1
-    for i, sel in enumerate(selects):
-        sel_name = str(sel.get("name", "")).lower()
-        opts = [
-            (str(o.get("value", "")).strip(), o.get_text(strip=True))
-            for o in sel.find_all("option")
-            if str(o.get("value", "")).strip() and o.get_text(strip=True) not in ("請選擇", "")
-        ]
-        # 判斷是否為主券商總公司選單
-        if "broker" in sel_name and "branch" not in sel_name and len(opts) >= 15:
-            firm_opts = opts
-            firm_idx = i
-            break
-        if len(opts) >= 30 and any(k in "".join(t for _, t in opts) for k in ("元大", "富邦", "高盛", "摩根")):
-            firm_opts = opts
-            firm_idx = i
-            break
-
-    # 尋找對應的分點下拉選單
-    for i, sel in enumerate(selects):
-        sel_name = str(sel.get("name", "")).lower()
-        if "branch" in sel_name or (firm_idx >= 0 and i == firm_idx + 1):
-            opts = [
-                (str(o.get("value", "")).strip(), o.get_text(strip=True))
-                for o in sel.find_all("option")
-                if str(o.get("value", "")).strip() and o.get_text(strip=True) not in ("請選擇", "")
-            ]
-            # 排除誤抓到年份／月份選單
-            if opts and not all(re.fullmatch(r"\d{1,3}", t) for _, t in opts):
-                branch_opts = opts
-                break
-
-    return firm_opts, branch_opts
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_all_broker_firms() -> list[dict]:
-    """取得全台券商總公司清單（優先富邦原生代碼，補齊證交所清單與常用外資順序）。"""
-    firms_by_code: dict[str, dict] = {}
-    twse_grouped = fetch_twse_all_branches()
-
-    # 1. 優先抓富邦原生券商總表（確保 BHID 參數 100% 吻合富邦接口）
+def _fetch_json_safe(url: str, timeout: int = 12) -> list:
     try:
-        resp = requests.get(
-            "https://fubon-ebrokerdj.fbs.com.tw/z/zg/zgb/zgb0.djhtm",
-            headers=HEADERS,
-            timeout=10,
-        )
-        resp.encoding = "cp950"
-        if resp.ok:
-            firm_opts, _ = _extract_selects_from_fubon_html(resp.text)
-            for param_val, fname in firm_opts:
-                disp_code = decode_fubon_code(param_val)
-                firms_by_code[disp_code] = {
-                    "display_code": disp_code,
-                    "bhid": param_val,
-                    "name": fname,
-                }
+        r = requests.get(url, headers=HEADERS, timeout=timeout)
+        if r.ok:
+            data = r.json()
+            if isinstance(data, list):
+                return data
+            if isinstance(data, dict) and isinstance(data.get("data"), list):
+                return data["data"]
     except Exception:
         pass
+    return []
 
-    # 2. 若富邦未回傳完整清單，補入證交所總公司名單
-    for firm_base, branches in twse_grouped.items():
-        # 找出總公司代表代碼（名稱完全等於 firm_base 或結尾為 0）
-        head = next((b for b in branches if b["name"] == firm_base), branches[0])
-        disp_code = head["display_code"]
-        if disp_code not in firms_by_code:
-            firms_by_code[disp_code] = {
-                "display_code": disp_code,
-                "bhid": disp_code,
-                "name": firm_base,
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_all_broker_directory() -> tuple[list[dict], dict[str, list[dict]]]:
+    """
+    透過證交所官方雙 OpenAPI 一次取得全台所有券商總公司與 800+ 詳細分點：
+    - 總公司：https://openapi.twse.com.tw/v1/brokerService/brokerList
+    - 分公司：https://openapi.twse.com.tw/v1/opendata/OpenData_BRK02
+    """
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_heads = ex.submit(_fetch_json_safe, "https://openapi.twse.com.tw/v1/brokerService/brokerList")
+        f_branches = ex.submit(_fetch_json_safe, "https://openapi.twse.com.tw/v1/opendata/OpenData_BRK02")
+        raw_heads = f_heads.result()
+        raw_branches = f_branches.result()
+
+    # 若 OpenAPI 總公司清單未回傳，改用證交所 RWD 接口備援
+    if not raw_heads:
+        raw_heads_rwd = _fetch_json_safe("https://www.twse.com.tw/rwd/zh/brokerService/brokerList?response=json")
+        for row in raw_heads_rwd:
+            if isinstance(row, list) and len(row) >= 2:
+                raw_heads.append({"Code": row[0], "Name": row[1]})
+
+    firms_by_code: dict[str, dict] = {}
+
+    # 1. 建立總公司表
+    for item in raw_heads:
+        if not isinstance(item, dict):
+            continue
+        code, name = _extract_code_name_from_dict(item)
+        if not code or len(code) != 4 or not name:
+            continue
+        code_up = code.upper()
+        firms_by_code[code_up] = {
+            "display_code": code_up,
+            "bhid": code_up,
+            "name": name,
+        }
+
+    # 補齊保底清單（避免外資或常用大券商缺漏）
+    for code, name in FALLBACK_FIRMS:
+        code_up = code.upper()
+        if code_up not in firms_by_code:
+            firms_by_code[code_up] = {
+                "display_code": code_up,
+                "bhid": code_up,
+                "name": name,
             }
 
-    # 3. 補入常用保底清單
-    for code, fname in FALLBACK_FIRMS:
-        if code not in firms_by_code:
-            firms_by_code[code] = {
-                "display_code": code,
-                "bhid": code,
-                "name": fname,
+    # 建立標準化總公司名稱對照（供名稱備援歸戶）
+    firm_name_to_code: dict[str, str] = {}
+    for fc, fobj in firms_by_code.items():
+        norm = fobj["name"].replace("臺", "台")
+        firm_name_to_code[norm] = fc
+
+    # 初始化每個總公司的分點集合（先把總公司本身放進去）
+    branches_by_firm: dict[str, dict[str, dict]] = {}
+    for fc, fobj in firms_by_code.items():
+        branches_by_firm[fc] = {
+            fc: {
+                "display_code": fc,
+                "param_code": encode_fubon_code(fc, preserve_case=True),
+                "name": fobj["name"],
+            }
+        }
+
+    # 2. 將 OpenData_BRK02 全部 800+ 分公司精準歸戶到對應總公司
+    for item in raw_branches:
+        if not isinstance(item, dict):
+            continue
+        raw_code, bname = _extract_code_name_from_dict(item)
+        if not raw_code or len(raw_code) != 4 or not bname:
+            continue
+
+        code_up = raw_code.upper()
+        target_firm = None
+
+        # 規則 1：完全命中總公司代碼
+        if code_up in firms_by_code:
+            target_firm = code_up
+        # 規則 2：前 3 碼 + '0'（適用玉山 884A->8840、元富 5921->5920、中國信託 616A->6160、國泰 8888->8880 等）
+        elif (code_up[:3] + "0") in firms_by_code:
+            target_firm = code_up[:3] + "0"
+        # 規則 3：前 2 碼 + '00'（適用元大 9811->9800、凱基 9268->9200、富邦 9658->9600、永豐金 9A95->9A00、群益 918G->9100 等）
+        elif (code_up[:2] + "00") in firms_by_code:
+            target_firm = code_up[:2] + "00"
+        # 規則 4：依分點名稱「總公司-分點」前綴比對
+        else:
+            prefix_name = bname.split("-")[0].replace("臺", "台").strip()
+            if prefix_name in firm_name_to_code:
+                target_firm = firm_name_to_code[prefix_name]
+            else:
+                for fn, fc in firm_name_to_code.items():
+                    if len(fn) >= 2 and (prefix_name.startswith(fn) or fn.startswith(prefix_name)):
+                        target_firm = fc
+                        break
+
+        if target_firm and target_firm in branches_by_firm:
+            # 確保顯示格式統一為「總公司-分點」（若原名稱不含 '-' 且非總公司本身，自動補上好讀格式）
+            firm_title = firms_by_code[target_firm]["name"]
+            disp_bname = bname
+            if code_up != target_firm and "-" not in disp_bname:
+                if disp_bname.replace("臺", "台").startswith(firm_title.replace("臺", "台")) and len(disp_bname) > len(firm_title):
+                    suffix_part = disp_bname[len(firm_title) :].lstrip("-")
+                    disp_bname = f"{firm_title}-{suffix_part}"
+
+            branches_by_firm[target_firm][code_up] = {
+                "display_code": code_up,
+                "param_code": encode_fubon_code(raw_code, preserve_case=True),
+                "raw_code": raw_code,
+                "name": disp_bname,
             }
 
-    # 排序：先放最常用幾家外資與大券商方便點選，其餘依代碼排序
-    priority_order = ["1470", "1480", "1650", "8440", "1440", "1590", "8960", "9800", "9600", "9200", "6160", "9A00"]
+    # 3. 排序總公司（最常用外資與大券商排前面，其餘依代碼）與各總公司旗下分點
+    priority_order = [
+        "1470", "1480", "1650", "8440", "1440", "1590", "8960",
+        "9800", "9600", "9200", "9A00", "9100", "6160", "8840", "5920", "8880", "5850", "7000",
+    ]
     priority_map = {c: idx for idx, c in enumerate(priority_order)}
 
     firm_list = list(firms_by_code.values())
     firm_list.sort(key=lambda x: (priority_map.get(x["display_code"], 999), x["display_code"]))
-    return firm_list
 
+    sorted_branches: dict[str, list[dict]] = {}
+    for fc, bdict in branches_by_firm.items():
+        blist = list(bdict.values())
+        blist.sort(key=lambda x: (0 if x["display_code"] == fc else 1, x["display_code"]))
+        sorted_branches[fc] = blist
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_branches_for_firm(bhid: str, firm_display_code: str, firm_name: str) -> list[dict]:
-    """取得指定券商旗下的所有詳細分點列表（先抓富邦原生分點，再合併證交所完整據點）。"""
-    branches_map: dict[str, dict] = {}
-
-    # 1. 優先向富邦查詢該總公司的原生分點下拉選單（可直接拿到富邦精確參數值）
-    try:
-        url = f"https://fubon-ebrokerdj.fbs.com.tw/z/zg/zgb/zgb0.djhtm?a={bhid}&b={bhid}"
-        resp = requests.get(url, headers=HEADERS, timeout=10)
-        resp.encoding = "cp950"
-        if resp.ok:
-            _, branch_opts = _extract_selects_from_fubon_html(resp.text)
-            for param_val, bname in branch_opts:
-                disp_code = decode_fubon_code(param_val)
-                branches_map[disp_code] = {
-                    "display_code": disp_code,
-                    "param_code": param_val,
-                    "name": bname,
-                }
-    except Exception:
-        pass
-
-    # 2. 合併證交所官方分點清單（確保像 中國信託-三重、中國信託-中壢 等所有據點都齊全）
-    twse_grouped = fetch_twse_all_branches()
-    clean_firm = firm_name.split("（")[0].split("-")[0].strip()
-
-    matched_twse: list[dict] = []
-    if clean_firm in twse_grouped:
-        matched_twse = twse_grouped[clean_firm]
-    else:
-        # 嘗試用前 3 碼或相近名稱對應（如「群益」對應「群益金鼎」）
-        prefix3 = firm_display_code[:3]
-        for g_name, g_list in twse_grouped.items():
-            if any(b["display_code"] == firm_display_code for b in g_list) or (
-                len(clean_firm) >= 2 and (clean_firm in g_name or g_name in clean_firm)
-            ):
-                matched_twse = g_list
-                break
-        if not matched_twse and len(prefix3) == 3:
-            for g_list in twse_grouped.values():
-                for b in g_list:
-                    if b["display_code"].startswith(prefix3):
-                        matched_twse.append(b)
-
-    for b in matched_twse:
-        dc = b["display_code"]
-        if dc not in branches_map:
-            branches_map[dc] = b
-
-    # 3. 至少保證總公司本身在清單最前面
-    if firm_display_code not in branches_map:
-        branches_map[firm_display_code] = {
-            "display_code": firm_display_code,
-            "param_code": bhid,
-            "name": firm_name,
-        }
-
-    branch_list = list(branches_map.values())
-    branch_list.sort(key=lambda x: (0 if x["display_code"] == firm_display_code else 1, x["display_code"]))
-    return branch_list
+    return firm_list, sorted_branches
 
 
 @st.cache_data(ttl=7200, show_spinner=False)
@@ -789,7 +781,6 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date, freq: str 
     info = directory.get(stock_id, {})
     stock_name = info.get("name", "")
 
-    # 依週期保留足夠前置天數，確保 SMA240 / SMA60 完整
     if freq == "M":
         fetch_start = date(2000, 1, 1)
     elif freq == "W":
@@ -823,7 +814,6 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date, freq: str 
     if df.empty:
         return pd.DataFrame(), stock_name
 
-    # 先以官方日報補齊最新交易日，確保本週／本月 K 棒最新不漏日
     patch_rows: list[dict] = []
     if used_suffix == ".TW":
         twse_rows, twse_name = fetch_twse_month_rows(stock_id, end_date)
@@ -858,7 +848,6 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date, freq: str 
 
     df = df.drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
 
-    # 依週期轉換（還原日／還原週／還原月）
     df["period_key"] = compute_period_key(df["Date"], freq)
     if freq in ("W", "M"):
         df = (
@@ -951,8 +940,7 @@ def fetch_broker_daily(
     start_date: date,
     end_date: date,
 ) -> tuple[pd.DataFrame, str]:
-    """抓取個股特定分點每日買賣超（自動處理長區間分段與英數分點代碼編碼重試）。"""
-    # 若區間超過 1 年（如週線／月線），按年切段抓取確保歷史資料完整
+    """抓取個股特定分點每日買賣超（自動處理長區間分段與英數分點代碼大小寫編碼）。"""
     chunks: list[tuple[date, date]] = []
     cur_end = end_date
     while cur_end >= start_date and len(chunks) < 5:
@@ -963,45 +951,37 @@ def fetch_broker_daily(
     all_rows: list[dict] = []
     fallback_name = ""
 
-    # 嘗試主要參數，若含英文字母且抓不到則自動切換另一種編碼重試
-    bhid_candidates = [bhid]
-    enc_bhid = encode_fubon_code(bhid)
-    dec_bhid = decode_fubon_code(bhid)
-    for c in (dec_bhid, enc_bhid):
-        if c not in bhid_candidates:
-            bhid_candidates.append(c)
+    # BHID 始終使用總公司 4 碼（如 8840、9A00），b 依富邦規則支援純數字與 16 碼編碼（含大小寫備援）
+    bhid_clean = decode_fubon_code(bhid).upper()
+    disp = branch_display_code.strip()
 
-    b_candidates = [branch_param]
-    enc_b = encode_fubon_code(branch_display_code)
-    dec_b = decode_fubon_code(branch_param)
-    for c in (enc_b, dec_b):
-        if c not in b_candidates:
-            b_candidates.append(c)
+    b_candidates: list[str] = []
+    for cand in (
+        branch_param,
+        encode_fubon_code(disp.upper(), preserve_case=True),
+        encode_fubon_code(disp[:3].upper() + disp[3:].lower(), preserve_case=True) if len(disp) == 4 else "",
+        disp.upper(),
+    ):
+        if cand and cand not in b_candidates:
+            b_candidates.append(cand)
 
-    used_pair = (bhid_candidates[0], b_candidates[0])
+    used_b = b_candidates[0]
     for idx_c, (cs, ce) in enumerate(chunks):
-        rows, fname = _fetch_broker_chunk(stock_id, used_pair[0], used_pair[1], cs, ce)
+        rows, fname = _fetch_broker_chunk(stock_id, bhid_clean, used_b, cs, ce)
         if fname and not fallback_name:
             fallback_name = fname
 
-        # 第一段若無資料且為英數代碼分點，嘗試備用編碼組合
-        if idx_c == 0 and not rows and (len(b_candidates) > 1 or len(bhid_candidates) > 1):
-            found = False
-            for bh_try in bhid_candidates:
-                for b_try in b_candidates:
-                    if (bh_try, b_try) == used_pair:
-                        continue
-                    rows_try, fname_try = _fetch_broker_chunk(stock_id, bh_try, b_try, cs, ce)
-                    if fname_try and not fallback_name:
-                        fallback_name = fname_try
-                    if rows_try:
-                        rows = rows_try
-                        used_pair = (bh_try, b_try)
-                        found = True
-                        break
-                    time.sleep(0.12)
-                if found:
+        # 若為含英文字母分點且第一組編碼無資料，自動嘗試備用大小寫編碼
+        if idx_c == 0 and not rows and len(b_candidates) > 1:
+            for b_try in b_candidates[1:]:
+                rows_try, fname_try = _fetch_broker_chunk(stock_id, bhid_clean, b_try, cs, ce)
+                if fname_try and not fallback_name:
+                    fallback_name = fname_try
+                if rows_try:
+                    rows = rows_try
+                    used_b = b_try
                     break
+                time.sleep(0.12)
 
         all_rows.extend(rows)
         if len(chunks) > 1:
@@ -1572,7 +1552,6 @@ document.addEventListener("mouseup", () => {{ isDragging = false; }});
 # 分頁 B & C 共用底層抓取：全市場三大法人（單日快取）＋ 富邦分點排行
 # =====================================================================
 def fetch_twse_t86_single(d: date) -> dict[str, dict]:
-    """抓取指定日期上市三大法人買賣超日報（回傳張數）。"""
     url = f"https://www.twse.com.tw/rwd/zh/fund/T86?date={d.strftime('%Y%m%d')}&selectType=ALLBUT0999&response=json"
     result: dict[str, dict] = {}
     try:
@@ -1614,7 +1593,6 @@ def fetch_twse_t86_single(d: date) -> dict[str, dict]:
 
 
 def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
-    """抓取指定日期上櫃三大法人買賣超明細（相容新版與舊版 API，回傳張數）。"""
     result: dict[str, dict] = {}
 
     try:
@@ -1697,7 +1675,6 @@ def fetch_tpex_insti_single(d: date) -> dict[str, dict]:
 
 @st.cache_data(ttl=14400, show_spinner=False)
 def fetch_insti_day_cached(d_iso: str) -> dict[str, dict]:
-    """單日上市＋上櫃三大法人快取（分頁 B 與 C 共用，切換區間不重複抓）。"""
     d = date.fromisoformat(d_iso)
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_twse = ex.submit(fetch_twse_t86_single, d)
@@ -1713,7 +1690,6 @@ def fetch_insti_day_cached(d_iso: str) -> dict[str, dict]:
 
 
 def load_insti_history(target_days: int) -> tuple[list[str], dict[str, dict[str, dict]]]:
-    """依目標交易日數載入三大法人資料並顯示進度條。"""
     candidate_dates = get_recent_trading_dates(max_days=target_days + 12)
     valid_dates: list[str] = []
     history: dict[str, dict[str, dict]] = {}
@@ -1739,7 +1715,6 @@ def load_insti_history(target_days: int) -> tuple[list[str], dict[str, dict[str,
 
 
 def parse_stock_cell(td) -> tuple[str, str] | None:
-    """從富邦 zgb0.djhtm 表格單元格解析股票代號與中文名稱。"""
     raw = str(td)
     m_js = re.search(
         r"GenLink2stk\s*\(\s*['\"][A-Za-z]*(\d{4,6}[A-Za-z]?)['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)",
@@ -1762,7 +1737,6 @@ def fetch_fubon_broker_rank_range(
     end_iso: str,
     check_exact_date: bool = False,
 ) -> tuple[dict[str, dict], str]:
-    """向富邦 zgb0.djhtm 抓取單日或指定區間（5/10/20/40日）的分點買賣超排行。"""
     sd = date.fromisoformat(start_iso)
     ed = date.fromisoformat(end_iso)
     e_param = f"{sd.year}-{sd.month}-{sd.day}"
@@ -1823,7 +1797,6 @@ def fetch_fubon_broker_rank_range(
 
 
 def load_broker_rank_history(broker_id: str, target_days: int = 10) -> tuple[list[str], dict[str, dict[str, dict]]]:
-    """往回抓取特定外資分點最近 target_days 個有效交易日的逐日進出排行。"""
     candidate_dates = get_recent_trading_dates(max_days=target_days + 10)
     valid_dates: list[str] = []
     history: dict[str, dict[str, dict]] = {}
@@ -1869,7 +1842,6 @@ def compute_streak_results(
     min_lots: int,
     directory: dict[str, dict],
 ) -> pd.DataFrame:
-    """依據篩選條件計算連買或連賣天數、累計張數與累計金額（嚴格排除 0）。"""
     if not valid_dates:
         return pd.DataFrame()
 
@@ -1940,7 +1912,6 @@ def compute_streak_results(
 
 
 def render_streak_html_table(df: pd.DataFrame, valid_dates: list[str], direction: str) -> None:
-    """渲染分頁 B【連買連賣選股】深色結果表（含成交量、累計張數與累計金額）。"""
     display_dates = valid_dates[:5]
     short_headers = [d[5:] for d in display_dates]
     th_days = "".join(f"<th>{h}</th>" for h in short_headers)
@@ -2036,7 +2007,6 @@ def compute_date_chip_insti_results(
     directory: dict[str, dict],
     require_latest_trust_nonzero: bool = False,
 ) -> pd.DataFrame:
-    """計算【依照日期籌碼】三大法人結果（投信數值嚴格不可為 0，必須正或負才列入統計）。"""
     if not valid_dates:
         return pd.DataFrame()
 
@@ -2163,7 +2133,6 @@ def compute_date_chip_broker_results(
     min_lots: int,
     directory: dict[str, dict],
 ) -> pd.DataFrame:
-    """計算【依照日期籌碼】單一外資分點區間買賣超結果（含買進、賣出、累計張數與累計金額）。"""
     has_dir = len(directory) > 0
     results = []
 
@@ -2216,7 +2185,6 @@ def render_date_chip_html_table(
     valid_dates: list[str],
     period_n: int,
 ) -> None:
-    """渲染分頁 C【依照日期籌碼】深色結果表。"""
     display_dates = valid_dates[:5]
     short_headers = [d[5:] for d in display_dates]
     th_days = "".join(f"<th>{h}</th>" for h in short_headers)
@@ -2347,513 +2315,17 @@ def on_freq_change() -> None:
         st.session_state["chart_range_preset"] = "近 5 年"
 
 
-def render_broker_selector(slot_num: int, firms: list[dict], default_firm_code: str) -> dict:
-    """渲染單一副圖的「券商總公司 → 詳細分點」二層可搜尋下拉選單。"""
-    st.markdown(f'<div class="subplot-label">副圖 {slot_num} 分點</div>', unsafe_allow_html=True)
-
+def render_broker_selector(
+    slot_num: int,
+    firms: list[dict],
+    branches_by_firm: dict[str, list[dict]],
+    default_firm_code: str,
+) -> dict:
+    """渲染單一副圖的「券商總公司 → 完整詳細分點列表」二層可搜尋下拉選單。"""
     firm_labels = [f"{f['display_code']} {f['name']}" for f in firms]
     default_idx = next((i for i, f in enumerate(firms) if f["display_code"] == default_firm_code), 0)
 
-    sel_firm_label = st.selectbox(
-        f"副圖 {slot_num} 券商",
-        firm_labels,
-        index=default_idx,
-        key=f"slot_{slot_num}_firm",
-        label_visibility="collapsed",
-    )
-    firm_obj = firms[firm_labels.index(sel_firm_label)]
-
-    branches = fetch_branches_for_firm(
-        bhid=firm_obj["bhid"],
-        firm_display_code=firm_obj["display_code"],
-        firm_name=firm_obj["name"],
-    )
-    branch_labels = [f"{b['display_code']} {b['name']}" for b in branches]
-
-    sel_branch_label = st.selectbox(
-        f"副圖 {slot_num} 詳細分點",
-        branch_labels,
-        index=0,
-        key=f"slot_{slot_num}_branch_{firm_obj['display_code']}",
-        label_visibility="collapsed",
-    )
-    branch_obj = branches[branch_labels.index(sel_branch_label)]
-
-    return {
-        "bhid": firm_obj["bhid"],
-        "param_code": branch_obj["param_code"],
-        "display_code": branch_obj["display_code"],
-        "name": branch_obj["name"],
-    }
-
-
-# =====================================================================
-# 側邊欄主導覽與設定（三個獨立分頁）
-# =====================================================================
-with st.sidebar:
-    st.markdown("### 功能分頁")
-    page_mode = st.radio(
-        "選擇功能",
-        ["分點籌碼看盤", "連買連賣選股", "依照日期籌碼"],
-        key="page_mode",
-        label_visibility="collapsed",
-    )
-    st.markdown("---")
-
-    if page_mode == "分點籌碼看盤":
-        st.markdown("#### 籌碼看盤設定")
-        directory = fetch_tw_stock_directory()
-
-        raw_stock_query = st.text_input(
-            "股票代號或股名",
-            key="chart_stock_id",
-            placeholder="輸入代號或股名（如 3090、日電貿）",
-        ).strip()
-
-        resolved_code, resolved_name, candidates = resolve_stock_input(raw_stock_query, directory)
-        if len(candidates) > 1:
-            cand_labels = [f"{c} {n}" for c, n in candidates]
-            picked = st.selectbox("找到多筆股票，請選擇", cand_labels, index=0)
-            resolved_code, resolved_name = candidates[cand_labels.index(picked)]
-
-        stock_id = resolved_code
-        if stock_id:
-            disp_stk = f"{stock_id} {resolved_name}".strip()
-            st.markdown(f'<div class="resolved-chip">查詢標的：{html_lib.escape(disp_stk)}</div>', unsafe_allow_html=True)
-
-        # 主圖週期切換（還原日／還原週／還原月）
-        freq_choice = st.radio(
-            "主圖週期",
-            list(FREQ_OPTIONS.keys()),
-            key="chart_freq_label",
-            horizontal=True,
-            on_change=on_freq_change,
-        )
-        freq_code, freq_title = FREQ_OPTIONS[freq_choice]
-
-        today = date.today()
-        preset = st.selectbox("統計區間", RANGE_PRESETS, key="chart_range_preset")
-        if preset == "近 3 個月":
-            start_date, end_date = today - timedelta(days=90), today
-        elif preset == "近 6 個月":
-            start_date, end_date = today - timedelta(days=180), today
-        elif preset == "近 1 年":
-            start_date, end_date = today - timedelta(days=365), today
-        elif preset == "近 2 年":
-            start_date, end_date = today - timedelta(days=730), today
-        elif preset == "近 3 年":
-            start_date, end_date = today - timedelta(days=1095), today
-        elif preset == "近 5 年":
-            start_date, end_date = today - timedelta(days=1825), today
-        else:
-            start_date = st.date_input("起始日期", value=today - timedelta(days=180))
-            end_date = st.date_input("結束日期", value=today)
-
-        st.markdown("---")
-        st.markdown("#### 追蹤分點設定（全券商詳細分點）")
-        all_firms = fetch_all_broker_firms()
-        b1_sel = render_broker_selector(1, all_firms, default_firm_code="1470")
-        b2_sel = render_broker_selector(2, all_firms, default_firm_code="1480")
-        b3_sel = render_broker_selector(3, all_firms, default_firm_code="1650")
-
-        st.markdown(
-            '<div class="sum-hint">副圖四：自動將【副圖 1 + 副圖 2 + 副圖 3】買賣超與累計走勢加總呈現</div>',
-            unsafe_allow_html=True,
-        )
-
-        if st.button("清除快取並重新抓取", width="stretch"):
-            st.cache_data.clear()
-            st.rerun()
-
-    elif page_mode == "連買連賣選股":
-        st.markdown("#### 連買連賣篩選條件")
-        scan_source_label = st.selectbox("追蹤對象", list(SCAN_SOURCES.keys()), index=0)
-        direction = st.selectbox("買賣方向", ["連買", "連賣"], index=0)
-        min_days = st.selectbox("連續天數（天以上）", [2, 3, 4, 5, 6, 7, 8, 10], index=1)
-        market_filter = st.selectbox("市場別", ["全部（上市＋上櫃）", "僅上市", "僅上櫃"], index=0)
-        exclude_etf = st.checkbox("排除 ETF（00 開頭）", value=True)
-        min_vol_lots = st.number_input("最低日成交量（張）", min_value=0, max_value=500000, value=500, step=100)
-        min_lots = st.number_input("最低累計張數（張）", min_value=0, max_value=500000, value=300, step=100)
-
-        st.markdown("---")
-        if st.button("清除快取並重新抓取最新盤後", width="stretch"):
-            st.cache_data.clear()
-            st.rerun()
-
-    else:
-        st.markdown("#### 依照日期籌碼設定")
-        dc_direction = st.selectbox("買賣方向", ["近 N 日買超", "近 N 日賣超"], index=0)
-        dc_period_n = st.selectbox(
-            "統計區間（交易日）",
-            [5, 10, 20, 40],
-            index=1,
-            format_func=lambda x: f"近 {x} 日",
-        )
-
-        dc_source_map = DATE_CHIP_BUY_SOURCES if dc_direction == "近 N 日買超" else DATE_CHIP_SELL_SOURCES
-        dc_source_label = st.selectbox("追蹤對象", list(dc_source_map.keys()), index=0)
-
-        dc_require_latest_trust = False
-        if dc_source_map[dc_source_label][1] in ("both", "trust"):
-            act_hint = "買超" if dc_direction == "近 N 日買超" else "賣超"
-            dc_require_latest_trust = st.checkbox(
-                f"最新交易日投信也不可為 0（當日須{act_hint}）",
-                value=False,
-            )
-
-        dc_market_filter = st.selectbox("市場別", ["全部（上市＋上櫃）", "僅上市", "僅上櫃"], index=0)
-        dc_exclude_etf = st.checkbox("排除 ETF（00 開頭）", value=True)
-        dc_min_vol_lots = st.number_input("最低日成交量（張）", min_value=0, max_value=500000, value=500, step=100)
-        dc_min_lots = st.number_input("最低累計張數（張）", min_value=0, max_value=500000, value=100, step=100)
-
-        st.markdown("---")
-        if st.button("清除快取並重新抓取最新盤後", width="stretch"):
-            st.cache_data.clear()
-            st.rerun()
-
-
-# =====================================================================
-# 主畫面路由
-# =====================================================================
-if page_mode == "分點籌碼看盤":
-    if not stock_id:
-        st.warning("找不到符合的股票，請輸入正確的台股代號或中文股名（例如 `3090`、`日電貿`、`台積電`）。")
-        st.stop()
-
-    selected_brokers = [b1_sel, b2_sel, b3_sel]
-
-    with st.spinner(f"正在抓取 {stock_id} {resolved_name}（{freq_title}）與三大分點籌碼..."):
-        price_df, stock_name = fetch_price_data(stock_id, start_date, end_date, freq=freq_code)
-        if price_df.empty:
-            st.error(f"找不到股票 `{stock_id}` 在此區間的行情資料，請確認代號或調整統計區間。")
-            st.stop()
-
-        brokers_payload = []
-        aligned_tables: list[tuple[str, pd.DataFrame]] = []
-        sum_net_series = pd.Series(0, index=price_df.index, dtype="int64")
-
-        for idx_b, b_sel in enumerate(selected_brokers, start=1):
-            bdf, fallback_name = fetch_broker_daily(
-                stock_id=stock_id,
-                bhid=b_sel["bhid"],
-                branch_param=b_sel["param_code"],
-                branch_display_code=b_sel["display_code"],
-                start_date=start_date,
-                end_date=end_date,
-            )
-            if not stock_name and fallback_name:
-                stock_name = fallback_name
-
-            merged = align_broker_to_price(price_df, bdf, freq=freq_code)
-            sum_net_series = sum_net_series + merged["net"].values
-
-            disp_label = f"{b_sel['name']} ({b_sel['display_code']})"
-            brokers_payload.append(
-                {
-                    "name": disp_label,
-                    "shortName": b_sel["name"],
-                    "code": b_sel["display_code"],
-                    "net": merged["net"].tolist(),
-                    "cum": merged["cum_net"].tolist(),
-                    "isSum": False,
-                }
-            )
-            aligned_tables.append((f"副圖{idx_b}_{b_sel['name']}", merged))
-            time.sleep(0.20)
-
-        # 副圖四：將副圖 1~3 買賣超做加總並計算累計
-        sum_cum_series = sum_net_series.cumsum()
-        sum_title = f"副圖1~3加總（{b1_sel['name']} + {b2_sel['name']} + {b3_sel['name']}）"
-        brokers_payload.append(
-            {
-                "name": sum_title,
-                "shortName": "副圖1~3加總",
-                "code": "SUM",
-                "net": sum_net_series.astype(int).tolist(),
-                "cum": sum_cum_series.astype(int).tolist(),
-                "isSum": True,
-            }
-        )
-
-    render_xq_chart(stock_id, stock_name or resolved_name, freq_title, price_df, brokers_payload)
-
-    with st.expander(f"查看{freq_title}行情與分點籌碼明細表（含副圖1~3加總，由新到舊）"):
-        table = price_df[["date_str", "Open", "High", "Low", "Close", "VolLots"]].rename(
-            columns={
-                "date_str": "日期",
-                "Open": "開",
-                "High": "高",
-                "Low": "低",
-                "Close": "收",
-                "VolLots": "量(張)",
-            }
-        )
-        for col in ("開", "高", "低", "收"):
-            table[col] = table[col].round(2)
-        for label_key, mdf in aligned_tables:
-            table[f"{label_key}_買賣超"] = mdf["net"].values
-            table[f"{label_key}_累計"] = mdf["cum_net"].values
-        table["副圖1~3合計_買賣超"] = sum_net_series.astype(int).values
-        table["副圖1~3合計_累計"] = sum_cum_series.astype(int).values
-        st.dataframe(table.iloc[::-1], width="stretch", hide_index=True)
-
-elif page_mode == "連買連賣選股":
-    # ================= 分頁 B：連買連賣選股 =================
-    source_type, metric_key = SCAN_SOURCES[scan_source_label]
-    fetch_days = 12 if min_days >= 8 else 10
-    directory = fetch_tw_stock_directory()
-
-    if source_type == "insti":
-        valid_dates, history = load_insti_history(target_days=fetch_days)
-    else:
-        valid_dates, history = load_broker_rank_history(broker_id=metric_key, target_days=fetch_days)
-
-    if not valid_dates:
-        st.error("暫時無法取得籌碼資料，請稍後按左側「清除快取並重新抓取」再試一次。")
-        st.stop()
-
-    res_df = compute_streak_results(
-        valid_dates=valid_dates,
-        history=history,
-        source_type=source_type,
-        metric_key=metric_key,
-        direction=direction,
-        min_days=min_days,
-        market_filter=market_filter,
-        exclude_etf=exclude_etf,
-        min_vol_lots=int(min_vol_lots),
-        min_lots=int(min_lots),
-        directory=directory,
-    )
-
-    extra_note = (
-        "<br><span style='color:#9AA0A6;font-size:12.5px;'>註：特定分點模式係針對該券商每日買賣超進榜前段個股計算連續進出；累計金額以最新收盤價估算。</span>"
-        if source_type == "broker"
-        else "<br><span style='color:#9AA0A6;font-size:12.5px;'>註：累計金額以「累計張數 × 最新收盤價」估算；點擊股票名稱將自動開新分頁顯示完整 K 線與三大分點籌碼。</span>"
-    )
-    st.markdown(
-        f"""
-        <div class="scan-summary">
-          <b>【{scan_source_label}】{direction} {min_days} 天以上</b>
-          ｜資料基準日：<b>{valid_dates[0]}</b>
-          ｜篩選門檻：日量 ≥ <b>{int(min_vol_lots):,} 張</b>、累計 ≥ <b>{int(min_lots):,} 張</b>
-          ｜符合檔數：<b>{len(res_df)} 檔</b>
-          {extra_note}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if res_df.empty:
-        st.warning("目前條件下沒有符合的股票，可試著調低「連續天數」、「最低日成交量」或「最低累計張數」。")
-        st.stop()
-
-    c1, c2, c3 = st.columns([2, 2, 1])
-    with c1:
-        kw = st.text_input("快速篩選（輸入代號或股名）", value="", placeholder="例如 2330 或 台積電").strip()
-    with c2:
-        sort_opt = st.selectbox(
-            "排序方式",
-            [
-                "累計金額（由大到小）",
-                "累計張數（由大到小）",
-                "連續天數（由多到少）",
-                "日成交量（由大到小）",
-                "漲跌幅（由高到低）",
-                "最新收盤價（由高到低）",
-                "股票代號（由小到大）",
-            ],
-            index=0,
-        )
-
-    filtered = res_df.copy()
-    if kw:
-        filtered = filtered[
-            filtered["code"].str.contains(kw, case=False, na=False)
-            | filtered["name"].str.contains(kw, case=False, na=False)
-        ]
-
-    if sort_opt == "累計金額（由大到小）":
-        filtered = filtered.sort_values(["abs_amount", "abs_sum"], ascending=[False, False])
-    elif sort_opt == "累計張數（由大到小）":
-        filtered = filtered.sort_values(["abs_sum", "streak"], ascending=[False, False])
-    elif sort_opt == "連續天數（由多到少）":
-        filtered = filtered.sort_values(["streak", "abs_amount"], ascending=[False, False])
-    elif sort_opt == "日成交量（由大到小）":
-        filtered = filtered.sort_values("vol_lots", ascending=False, na_position="last")
-    elif sort_opt == "漲跌幅（由高到低）":
-        filtered = filtered.sort_values("change_pct", ascending=False, na_position="last")
-    elif sort_opt == "最新收盤價（由高到低）":
-        filtered = filtered.sort_values("close", ascending=False, na_position="last")
-    else:
-        filtered = filtered.sort_values("code", ascending=True)
-
-    with c3:
-        st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-        export_df = filtered.copy()
-        export_df["累計金額(萬元)"] = (export_df["cum_amount"] / 1e4).round(1)
-        export_cols = ["code", "name", "market", "close", "change_pct", "vol_lots", "streak", "streak_sum", "累計金額(萬元)"] + valid_dates[:5]
-        csv_bytes = export_df[export_cols].to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
-        st.download_button(
-            label="匯出 CSV",
-            data=csv_bytes,
-            file_name=f"連買連賣_{scan_source_label}_{direction}{min_days}天_{valid_dates[0].replace('/', '')}.csv",
-            mime="text/csv",
-            width="stretch",
-        )
-
-    render_streak_html_table(filtered, valid_dates, direction)
-
-else:
-    # ================= 分頁 C：依照日期籌碼（近 5/10/20/40 日買超／賣超） =================
-    dc_source_map = DATE_CHIP_BUY_SOURCES if dc_direction == "近 N 日買超" else DATE_CHIP_SELL_SOURCES
-    source_type, metric_key = dc_source_map[dc_source_label]
-    is_buy = dc_direction == "近 N 日買超"
-    directory = fetch_tw_stock_directory()
-
-    if source_type == "insti":
-        valid_dates, history = load_insti_history(target_days=dc_period_n)
-        if not valid_dates:
-            st.error("暫時無法取得三大法人資料，請稍後按左側「清除快取並重新抓取」再試一次。")
-            st.stop()
-
-        res_df = compute_date_chip_insti_results(
-            valid_dates=valid_dates,
-            history=history,
-            metric_key=metric_key,
-            is_buy=is_buy,
-            market_filter=dc_market_filter,
-            exclude_etf=dc_exclude_etf,
-            min_vol_lots=int(dc_min_vol_lots),
-            min_lots=int(dc_min_lots),
-            directory=directory,
-            require_latest_trust_nonzero=dc_require_latest_trust,
-        )
-        date_range_label = f"統計區間：<b>{valid_dates[-1]} ～ {valid_dates[0]}</b>（共 {len(valid_dates)} 交易日）"
-    else:
-        td_list = get_recent_trading_dates(max_days=dc_period_n + 5)
-        broker_map: dict[str, dict] = {}
-        start_d, end_d = td_list[min(dc_period_n - 1, len(td_list) - 1)], td_list[0]
-
-        for idx_try in range(min(3, len(td_list))):
-            cand_end = td_list[idx_try]
-            cand_start = td_list[min(idx_try + dc_period_n - 1, len(td_list) - 1)]
-            with st.spinner(f"正在查詢【{dc_source_label}】近 {dc_period_n} 個交易日區間買賣超排行..."):
-                bmap, _ = fetch_fubon_broker_rank_range(
-                    broker_id=metric_key,
-                    start_iso=cand_start.isoformat(),
-                    end_iso=cand_end.isoformat(),
-                    check_exact_date=False,
-                )
-            if bmap:
-                broker_map = bmap
-                start_d, end_d = cand_start, cand_end
-                break
-
-        if not broker_map:
-            st.error("暫時無法取得富邦分點區間資料，請稍後再試。")
-            st.stop()
-
-        valid_dates = [end_d.strftime("%Y/%m/%d"), start_d.strftime("%Y/%m/%d")]
-        res_df = compute_date_chip_broker_results(
-            broker_map=broker_map,
-            is_buy=is_buy,
-            market_filter=dc_market_filter,
-            exclude_etf=dc_exclude_etf,
-            min_vol_lots=int(dc_min_vol_lots),
-            min_lots=int(dc_min_lots),
-            directory=directory,
-        )
-        date_range_label = f"統計區間：<b>{start_d.strftime('%Y/%m/%d')} ～ {end_d.strftime('%Y/%m/%d')}</b>（近 {dc_period_n} 交易日）"
-
-    act_word = "買超" if is_buy else "賣超"
-    trust_badge = ""
-    if source_type == "insti" and metric_key in ("both", "trust"):
-        latest_txt = "，且最新交易日投信同向不為 0" if dc_require_latest_trust else ""
-        trust_badge = f"｜<span style='color:#FFD54F;'>已鎖定：投信數值嚴格不為 0（買超必正、賣超必負{latest_txt}）</span>"
-
-    extra_note = (
-        "<br><span style='color:#9AA0A6;font-size:12.5px;'>註：特定分點模式係取該券商指定區間買賣超進榜前段個股；累計金額以最新收盤價估算。</span>"
-        if source_type == "broker"
-        else "<br><span style='color:#9AA0A6;font-size:12.5px;'>註：累計金額以「累計張數 × 最新收盤價」估算；點擊股票名稱將自動開新分頁顯示完整 K 線與三大分點籌碼。</span>"
-    )
-
-    st.markdown(
-        f"""
-        <div class="scan-summary">
-          <b>【依照日期籌碼】{dc_source_label}｜近 {dc_period_n} 日{act_word}</b>
-          ｜{date_range_label}
-          ｜篩選門檻：日量 ≥ <b>{int(dc_min_vol_lots):,} 張</b>、累計 ≥ <b>{int(dc_min_lots):,} 張</b>
-          ｜符合檔數：<b>{len(res_df)} 檔</b>
-          {trust_badge}
-          {extra_note}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if res_df.empty:
-        st.warning("目前條件下沒有符合的股票，可試著調低「最低日成交量」或「最低累計張數」。")
-        st.stop()
-
-    c1, c2, c3 = st.columns([2, 2, 1])
-    with c1:
-        kw = st.text_input("快速篩選（輸入代號或股名）", value="", placeholder="例如 2330 或 台積電").strip()
-    with c2:
-        sort_opt = st.selectbox(
-            "排序方式",
-            [
-                "累計金額（由大到小）",
-                "累計張數（由大到小）",
-                "日成交量（由大到小）",
-                "漲跌幅（由高到低）",
-                "最新收盤價（由高到低）",
-                "股票代號（由小到大）",
-            ],
-            index=0,
-        )
-
-    filtered = res_df.copy()
-    if kw:
-        filtered = filtered[
-            filtered["code"].str.contains(kw, case=False, na=False)
-            | filtered["name"].str.contains(kw, case=False, na=False)
-        ]
-
-    if sort_opt == "累計金額（由大到小）":
-        filtered = filtered.sort_values(["abs_amount", "abs_lots"], ascending=[False, False])
-    elif sort_opt == "累計張數（由大到小）":
-        filtered = filtered.sort_values(["abs_lots", "abs_amount"], ascending=[False, False])
-    elif sort_opt == "日成交量（由大到小）":
-        filtered = filtered.sort_values("vol_lots", ascending=False, na_position="last")
-    elif sort_opt == "漲跌幅（由高到低）":
-        filtered = filtered.sort_values("change_pct", ascending=False, na_position="last")
-    elif sort_opt == "最新收盤價（由高到低）":
-        filtered = filtered.sort_values("close", ascending=False, na_position="last")
-    else:
-        filtered = filtered.sort_values("code", ascending=True)
-
-    with c3:
-        st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-        export_df = filtered.copy()
-        export_df["累計金額(萬元)"] = (export_df["cum_amount"] / 1e4).round(1)
-        base_cols = ["code", "name", "market", "close", "change_pct", "vol_lots", "cum_lots", "累計金額(萬元)"]
-        extra_exp = [c for c in ("foreign_sum", "trust_sum", "buy_lots", "sell_lots") if c in export_df.columns and export_df[c].notna().any()]
-        day_exp = [d for d in valid_dates[:5] if d in export_df.columns]
-        csv_bytes = export_df[base_cols + extra_exp + day_exp].to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
-        st.download_button(
-            label="匯出 CSV",
-            data=csv_bytes,
-            file_name=f"依照日期籌碼_近{dc_period_n}日{act_word}_{valid_dates[0].replace('/', '')}.csv",
-            mime="text/csv",
-            width="stretch",
-        )
-
-    render_date_chip_html_table(
-        df=filtered,
-        source_type=source_type,
-        metric_key=metric_key,
-        is_buy=is_buy,
-        valid_dates=valid_dates,
-        period_n=dc_period_n,
-    )
+    # 先取得當前所選總公司以顯示其詳細據點總數
+    cur_firm_key = f"slot_{slot_num}_firm_v2"
+    cur_firm_label = st.session_state.get(cur_firm_key, firm_labels[default_idx])
+    cur_idx = firm_labels.
