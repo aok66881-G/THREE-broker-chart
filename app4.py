@@ -1,4 +1,6 @@
+import html as html_lib
 import io
+import json
 import re
 import time
 import warnings
@@ -6,12 +8,16 @@ from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 import urllib3
 from bs4 import BeautifulSoup
-from plotly.subplots import make_subplots
+
+try:
+    import common
+except ImportError:
+    common = None
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 warnings.filterwarnings("ignore")
@@ -23,6 +29,39 @@ HEADERS = {
     ),
     "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
 }
+
+RANGE_BARS_MAP = {
+    "近 3 個月": 65,
+    "近 6 個月": 130,
+    "近 8 個月": 165,
+    "近 1 年": 240,
+}
+
+MAIN_INDICATOR_OPTIONS = [
+    "結算白框",
+    "當月均價",
+    "扣底白線",
+    "上升季線",
+    "下降季線",
+    "起跳區域",
+    "起墜區域",
+    "恐慌下軌",
+    "波浪虛線",
+    "中心軸線 (1.00)",
+    "中心上軌 (1.13)",
+    "殺出蟄伏",
+]
+
+SUB_INDICATOR_OPTIONS = [
+    "成交金額",
+    "融資金額",
+    "融資比率",
+    "融券張數",
+    "威廉五五",
+    "十大未沖",
+    "乖離熱度",
+    "不顯示",
+]
 
 
 def safe_float(val) -> float:
@@ -52,7 +91,7 @@ def roc_to_dt(date_str: str):
         return pd.NaT
 
 
-def get_month_starts(months_back: int = 12) -> list[datetime]:
+def get_month_starts(months_back: int = 18) -> list[datetime]:
     now = datetime.now()
     y, m = now.year, now.month
     res = []
@@ -65,16 +104,44 @@ def get_month_starts(months_back: int = 12) -> list[datetime]:
     return list(reversed(res))
 
 
+def resolve_stock_query(query: str, directory: dict[str, dict]) -> tuple[str, str, list[tuple[str, str]]]:
+    q = query.strip()
+    if not q:
+        return "", "", []
+    m_lead = re.match(r"^(\d{4,6}[A-Za-z]?)\s+(.+)$", q)
+    if m_lead:
+        code = m_lead.group(1).upper()
+        name = directory.get(code, {}).get("name") or m_lead.group(2).strip()
+        return code, name, [(code, name)]
+    q_up = q.upper()
+    if q_up in directory:
+        return q_up, directory[q_up].get("name", ""), [(q_up, directory[q_up].get("name", ""))]
+    if re.fullmatch(r"\d{4,6}[A-Za-z]?", q_up):
+        return q_up, "", [(q_up, "")]
+    for code, info in directory.items():
+        if info.get("name", "").strip().upper() == q_up:
+            return code, info["name"], [(code, info["name"])]
+    matches = []
+    for code, info in directory.items():
+        name = info.get("name", "").strip()
+        if name and (q_up in name.upper() or q_up in code.upper()):
+            matches.append((0 if (name.upper().startswith(q_up) or code.upper().startswith(q_up)) else 1, len(name), code, name))
+    matches.sort()
+    cands = [(c, n) for _, _, c, n in matches[:25]]
+    return (cands[0][0], cands[0][1], cands) if cands else ("", "", [])
+
+
+@st.cache_resource
+def _get_margin_store() -> dict:
+    """僅快取有效資券數據，避免限流時鎖住空值"""
+    return {}
+
+
 # ==============================================================================
 # 一、富邦 eBrokerDJ（個股日線、個股資券、大盤 OHLC 補齊）
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
-def fetch_fubon_kline(code: str, adjusted: bool = False, count: int = 320) -> pd.DataFrame:
-    """
-    從富邦 eBrokerDJ 抓取日 K 線：
-    - 個股代號如 '2330'；大盤加權為 'EB09999'，櫃買指數為 'EB18888'
-    - b='A' 還原日線；b='D' 未還原日線
-    """
+def fetch_fubon_kline(code: str, adjusted: bool = False, count: int = 420) -> pd.DataFrame:
     b_param = "A" if adjusted else "D"
     url = f"https://fubon-ebrokerdj.fbs.com.tw/Z/ZC/ZCW/CZKC1.djbcd?a={code}&b={b_param}&c={count}"
     try:
@@ -102,7 +169,6 @@ def fetch_fubon_kline(code: str, adjusted: bool = False, count: int = 320) -> pd
             safe_float(closes[i]),
             safe_float(vols[i]),
         )
-        # 富邦個股成交量單位為張；成交金額以 收盤價 * 張數 * 1000 估算（元）
         amt = c * v * 1000.0 if (not np.isnan(c) and not np.isnan(v)) else np.nan
         rows.append(
             {"Date": dt, "Open": o, "High": h, "Low": l, "Close": c, "Volume": v, "Amount": amt}
@@ -113,8 +179,7 @@ def fetch_fubon_kline(code: str, adjusted: bool = False, count: int = 320) -> pd
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def fetch_fubon_stock_margin(stock_id: str, days_back: int = 360) -> pd.DataFrame:
-    """從富邦 eBrokerDJ 抓取個股歷史融資餘額（張）與融券餘額（張）"""
+def fetch_fubon_stock_margin(stock_id: str, days_back: int = 480) -> pd.DataFrame:
     end_dt = datetime.now()
     start_dt = end_dt - timedelta(days=days_back)
     c_str = f"{start_dt.year}-{start_dt.month}-{start_dt.day}"
@@ -152,8 +217,7 @@ def fetch_fubon_stock_margin(stock_id: str, days_back: int = 360) -> pd.DataFram
 # 二、證交所 TWSE / 櫃買中心 TPEx / 期交所 TAIFEX 官方公開介面
 # ==============================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_twse_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
-    """證交所官方：MI_5MINS_HIST（加權日 OHLC）＋ FMTQIK（每日成交金額與量）"""
+def fetch_twse_index_and_turnover(months_back: int = 18) -> pd.DataFrame:
     ohlc_rows, amt_rows = [], []
     for dt_m in get_month_starts(months_back):
         ymd = dt_m.strftime("%Y%m%d")
@@ -191,7 +255,6 @@ def fetch_twse_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
     df_ohlc = pd.DataFrame(ohlc_rows).drop_duplicates("Date") if ohlc_rows else pd.DataFrame()
     df_amt = pd.DataFrame(amt_rows).drop_duplicates("Date") if amt_rows else pd.DataFrame()
 
-    # 若證交所 OHLC 暫時限流，自動以富邦加權日線補齊 OHLC
     if df_ohlc.empty:
         fb_tse = fetch_fubon_kline("EB09999", adjusted=False, count=months_back * 25)
         if not fb_tse.empty:
@@ -207,8 +270,7 @@ def fetch_twse_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_tpex_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
-    """櫃買中心官方：tradingIndex（成交金額與收盤），OHLC 合併富邦櫃買日線（EB18888）"""
+def fetch_tpex_index_and_turnover(months_back: int = 18) -> pd.DataFrame:
     amt_rows = []
     for dt_m in get_month_starts(months_back):
         d_str = dt_m.strftime("%Y/%m/%d")
@@ -223,7 +285,7 @@ def fetch_tpex_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
                         {
                             "Date": d,
                             "Volume": safe_float(row[1]),
-                            "Amount": safe_float(row[2]) * 1000.0,  # 仟元 -> 元
+                            "Amount": safe_float(row[2]) * 1000.0,
                             "TPExClose": safe_float(row[4]),
                         }
                     )
@@ -250,61 +312,87 @@ def fetch_tpex_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
     return df_ohlc
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_twse_margin_day(ymd: str) -> dict:
-    """證交所官方：MI_MARGN 單日信用交易統計"""
+    store = _get_margin_store()
+    key = ("TWSE", ymd)
+    today_ymd = datetime.now().strftime("%Y%m%d")
+    if key in store:
+        cached_val, ts = store[key]
+        if ymd != today_ymd or (time.time() - ts < 1800):
+            return cached_val
+
     url = f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?date={ymd}&selectType=MS&response=json"
-    try:
-        j = requests.get(url, headers=HEADERS, timeout=10, verify=False).json()
-        if j.get("stat") != "OK" or not j.get("tables"):
-            return {}
-        tbl = j["tables"][0]
-        fields = tbl.get("fields", [])
-        today_idx = next((i for i, f in enumerate(fields) if "今日餘額" in str(f)), 5)
+    for attempt in range(2):
+        try:
+            j = requests.get(url, headers=HEADERS, timeout=10, verify=False).json()
+            if j.get("stat") != "OK":
+                return {}
+            rows, today_idx = [], 5
+            if j.get("tables"):
+                tbl = j["tables"][0]
+                fields = tbl.get("fields", [])
+                today_idx = next((i for i, f in enumerate(fields) if "今日餘額" in str(f)), 5)
+                rows = tbl.get("data", [])
+            elif j.get("creditList"):
+                rows = j.get("creditList", [])
 
-        margin_amt = np.nan
-        short_shares = np.nan
-        for row in tbl.get("data", []):
-            label = str(row[0])
-            if "融資金額" in label:
-                margin_amt = safe_float(row[today_idx]) * 1000.0  # 仟元 -> 元
-            elif "融券" in label and "交易單位" in label:
-                short_shares = safe_float(row[today_idx])
-        return {"MarginAmount": margin_amt, "ShortShares": short_shares}
-    except Exception:
-        return {}
+            margin_amt, short_shares = np.nan, np.nan
+            for row in rows:
+                label = str(row[0])
+                if "融資金額" in label:
+                    margin_amt = safe_float(row[today_idx]) * 1000.0
+                elif "融券" in label and "交易單位" in label:
+                    short_shares = safe_float(row[today_idx])
+            if not np.isnan(margin_amt) or not np.isnan(short_shares):
+                res = {"MarginAmount": margin_amt, "ShortShares": short_shares}
+                store[key] = (res, time.time())
+                return res
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.3)
+    return {}
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_tpex_margin_day(ymd_slash: str) -> dict:
-    """櫃買中心官方：margin/balance 單日上櫃信用交易統計"""
+    store = _get_margin_store()
+    key = ("TPEX", ymd_slash)
+    today_slash = datetime.now().strftime("%Y/%m/%d")
+    if key in store:
+        cached_val, ts = store[key]
+        if ymd_slash != today_slash or (time.time() - ts < 1800):
+            return cached_val
+
     url = f"https://www.tpex.org.tw/www/zh-tw/margin/balance?date={ymd_slash}&response=json"
-    try:
-        j = requests.get(url, headers=HEADERS, timeout=10, verify=False).json()
-        tables = j.get("tables", [])
-        if not tables:
-            return {}
-        summary = tables[0].get("summary", [])
-        margin_amt = np.nan
-        short_shares = np.nan
-        for s_row in summary:
-            row_text = " ".join(str(x) for x in s_row)
-            if "融資金額" in row_text or "仟元" in row_text:
-                nums = [safe_float(x) for x in s_row if not np.isnan(safe_float(x))]
-                if len(nums) >= 5:
-                    margin_amt = nums[4] * 1000.0
-            if "合計" in row_text and "金額" not in row_text:
-                nums = [safe_float(x) for x in s_row if not np.isnan(safe_float(x))]
-                if len(nums) >= 12:
-                    short_shares = nums[11]
-        return {"MarginAmount": margin_amt, "ShortShares": short_shares}
-    except Exception:
-        return {}
+    for attempt in range(2):
+        try:
+            j = requests.get(url, headers=HEADERS, timeout=10, verify=False).json()
+            tables = j.get("tables", [])
+            if not tables:
+                return {}
+            summary = tables[0].get("summary", [])
+            margin_amt, short_shares = np.nan, np.nan
+            for s_row in summary:
+                row_text = " ".join(str(x) for x in s_row)
+                if "融資金額" in row_text or "仟元" in row_text:
+                    nums = [safe_float(x) for x in s_row if not np.isnan(safe_float(x))]
+                    if len(nums) >= 5:
+                        margin_amt = nums[4] * 1000.0
+                if "合計" in row_text and "金額" not in row_text:
+                    nums = [safe_float(x) for x in s_row if not np.isnan(safe_float(x))]
+                    if len(nums) >= 12:
+                        short_shares = nums[11]
+            if not np.isnan(margin_amt) or not np.isnan(short_shares):
+                res = {"MarginAmount": margin_amt, "ShortShares": short_shares}
+                store[key] = (res, time.time())
+                return res
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.3)
+    return {}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_taifex_top10(days_back: int = 260, contract_mode: str = "所有契約") -> pd.DataFrame:
-    """期交所官方：largeTraderFutDown（臺股期貨 TX 前十大交易人未沖銷買賣口數）"""
+def fetch_taifex_top10(days_back: int = 380, contract_mode: str = "近月契約") -> pd.DataFrame:
     url = "https://www.taifex.com.tw/cht/3/largeTraderFutDown"
     end_dt = datetime.now()
     start_dt = end_dt - timedelta(days=days_back)
@@ -357,8 +445,8 @@ def fetch_taifex_top10(days_back: int = 260, contract_mode: str = "所有契約"
 
     if col_type:
         t_vals = df_tx[col_type].astype(str).str.strip()
-        if "0" in t_vals.values:
-            df_tx = df_tx[t_vals == "0"]
+        if t_vals.isin(["0", "0.0"]).any():
+            df_tx = df_tx[t_vals.isin(["0", "0.0"])]
 
     df_tx["Date"] = df_tx[col_date].apply(roc_to_dt)
     df_tx["Exp"] = df_tx[col_exp].astype(str).str.strip()
@@ -380,12 +468,11 @@ def fetch_taifex_top10(days_back: int = 260, contract_mode: str = "所有契約"
 # ==============================================================================
 # 三、蘭弦大盤 XS 指標核心計算引擎
 # ==============================================================================
-def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict], dict]:
+def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dict]]:
     df = df.copy().sort_values("Date").reset_index(drop=True)
     n = len(df)
-    meta = {"last_ju_val": np.nan, "last_ju_date": "", "last_jd_val": np.nan, "last_jd_date": ""}
     if n == 0:
-        return df, [], meta
+        return df, []
 
     O = df["Open"].values.astype(float)
     H = df["High"].values.astype(float)
@@ -394,7 +481,11 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
     V_series = df["Amount"].fillna(df["Volume"]) if "Amount" in df.columns else df["Volume"]
     V = V_series.values.astype(float)
 
-    # 1. 當月均價 & 結算日 KN（每月第 3 個週三歸零）
+    df["PrevClose"] = pd.Series(C).shift(1)
+    df["Change"] = df["Close"] - df["PrevClose"]
+    df["ChangePct"] = (df["Change"] / df["PrevClose"].replace(0, np.nan)) * 100.0
+
+    # 1. 當月均價（PLOT2）與結算白框（PLOT1）
     value1 = (O + H + L + C) / 4.0
     kn_arr = np.zeros(n, dtype=int)
     monthly_avg = np.full(n, np.nan)
@@ -408,26 +499,40 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
             kn = 0
             is_settlement[i] = True
         kn_arr[i] = kn
-        win = max(kn, 1)
-        monthly_avg[i] = np.nanmean(value1[max(0, i - win + 1) : i + 1])
+        monthly_avg[i] = np.nanmean(value1[max(0, i - kn + 1) : i + 1]) if kn > 0 else np.nan
 
     df["KN"] = kn_arr
     df["IsSettlement"] = is_settlement
     df["MonthlyAvg"] = monthly_avg
 
-    # 2. 扣底白線（54 根前收盤價水平延伸至最新一根）
+    # 2. 扣底白線（PLOT3）
     deduct_line = np.full(n, np.nan)
     if n >= 55:
         deduct_line[n - 55 :] = C[n - 55]
     df["DeductLine"] = deduct_line
 
-    # 3. 55 日季線（上升／下降獨立欄位）
-    ma55 = pd.Series(C).rolling(55).mean()
-    df["MA55"] = ma55
-    df["MA55_Up"] = np.where(ma55 > ma55.shift(1), ma55, np.nan)
-    df["MA55_Down"] = np.where(ma55 <= ma55.shift(1), ma55, np.nan)
+    # 3. 55 日季線（PLOT4 上升／PLOT5 下降，銜接轉折點避免 1 根空隙）
+    ma55 = pd.Series(C).rolling(55).mean().values
+    ma55_up = np.full(n, np.nan)
+    ma55_dn = np.full(n, np.nan)
+    for i in range(1, n):
+        if np.isnan(ma55[i]):
+            continue
+        is_up = (not np.isnan(ma55[i - 1])) and (ma55[i] > ma55[i - 1])
+        if is_up:
+            ma55_up[i] = ma55[i]
+            if np.isnan(ma55_up[i - 1]) and not np.isnan(ma55[i - 1]):
+                ma55_up[i - 1] = ma55[i - 1]
+        else:
+            ma55_dn[i] = ma55[i]
+            if np.isnan(ma55_dn[i - 1]) and not np.isnan(ma55[i - 1]):
+                ma55_dn[i - 1] = ma55[i - 1]
 
-    # 4. 中心三軌（中心下軌即「恐慌下軌」）
+    df["MA55"] = ma55
+    df["MA55_Up"] = ma55_up
+    df["MA55_Down"] = ma55_dn
+
+    # 4. 恐慌下軌（PLOT45 = VALUE2 * 0.92）與選配之中心軸／上軌
     hh89 = pd.Series(H).rolling(89).max()
     ll89 = pd.Series(L).rolling(89).min()
     value2 = ((hh89 + ll89) / 2.0).rolling(13).mean()
@@ -435,15 +540,11 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
     df["CenterUp"] = value2 * 1.13
     df["PanicDown"] = value2 * 0.92
 
-    # 5. 起跳區域 (Condition41) / 起墜區域 (Condition42)
-    ju_low = np.full(n, np.nan)
-    ju_high = np.full(n, np.nan)
-    jd_low = np.full(n, np.nan)
-    jd_high = np.full(n, np.nan)
-
-    ju_count = 0
-    jd_count = 0
-    val16 = val17 = val18 = val19 = np.nan
+    # 5. 起跳區域（Plot43 = VALUE16）與起墜區域（Plot44 = VALUE18）
+    ju_line = np.full(n, np.nan)
+    jd_line = np.full(n, np.nan)
+    ju_count = jd_count = 0
+    val16 = val18 = np.nan
 
     for i in range(1, n):
         cond41 = (L[i] > H[i - 1]) and ((C[i] >= (H[i] + L[i]) / 2.0) or (C[i] >= O[i])) and (H[i] >= H[i - 1])
@@ -454,35 +555,27 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
             ju_count += 1
             if ju_count == 1:
                 val16 = max(O[i - 1], C[i - 1])
-                val17 = L[i]
-                meta["last_ju_val"] = val16
-                meta["last_ju_date"] = df["Date"].iloc[i].strftime("%m/%d")
 
         if cond42:
             ju_count = 0
             jd_count += 1
             if jd_count == 1:
                 val18 = min(O[i - 1], C[i - 1])
-                val19 = O[i]
-                meta["last_jd_val"] = val18
-                meta["last_jd_date"] = df["Date"].iloc[i].strftime("%m/%d")
 
-        if ju_count > 0 and i >= 2:
-            if (C[i] < val16) and (C[i - 1] < val16) and (C[i - 2] < val16):
-                ju_count = 0
-        if jd_count > 0 and i >= 2:
-            if (C[i] > val18) and (C[i - 1] > val18) and (C[i - 2] > val18):
-                jd_count = 0
+        if ju_count > 0 and i >= 2 and (C[i] < val16) and (C[i - 1] < val16) and (C[i - 2] < val16):
+            ju_count = 0
+        if jd_count > 0 and i >= 2 and (C[i] > val18) and (C[i - 1] > val18) and (C[i - 2] > val18):
+            jd_count = 0
 
         if ju_count > 0:
-            ju_low[i], ju_high[i] = min(val16, val17), max(val16, val17)
+            ju_line[i] = val16
         if jd_count > 0:
-            jd_low[i], jd_high[i] = min(val18, val19), max(val18, val19)
+            jd_line[i] = val18
 
-    df["JU_Low"], df["JU_High"] = ju_low, ju_high
-    df["JD_Low"], df["JD_High"] = jd_low, jd_high
+    df["JU_Line"] = ju_line
+    df["JD_Line"] = jd_line
 
-    # 6. 殺出蟄伏 (Condition43)
+    # 6. 殺出蟄伏（Condition43）
     s_l, s_c, s_o, s_v = pd.Series(L), pd.Series(C), pd.Series(O), pd.Series(V)
     cond43 = (
         (s_c > s_o)
@@ -494,7 +587,7 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
     cond43_trigger = cond43 & (~cond43.shift(1).fillna(False))
     df["Ambush"] = np.where(cond43_trigger, s_l.rolling(2).min(), np.nan)
 
-    # 7. 波浪虛線（5 根高低轉折狀態機）
+    # 7. 波浪虛線（plotline 6 & 7）
     wave_segments = []
     H1 = H2 = H3 = L1 = L2 = L3 = 0.0
     H1Date = H2Date = H3Date = L1Date = L2Date = L3Date = 0
@@ -511,25 +604,21 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
             H3, H2, H1 = H2, H1, H[i - 2]
             H3Date, H2Date, H1Date = H2Date, H1Date, date_ints[i - 2]
             H3NO, AANO, ANO = AANO, ANO, i
-            if H1Date > L1Date:
+            if H1Date >= L1Date:
                 if H2 > 0 and L2 > 0 and BNO >= 2 and ANO >= 2:
-                    wave_segments.append(
-                        {"x0": date_strs[BNO - 2], "y0": L1, "x1": date_strs[ANO - 2], "y1": H1}
-                    )
+                    wave_segments.append({"i0": BNO - 2, "y0": float(L1), "i1": ANO - 2, "y1": float(H1)})
                 value71 = 1
 
         if L[i - 2] == l_min5 and L[i - 1] > L[i - 2] and (value71 == 1 or L[i - 2] < L1):
             L3, L2, L1 = L2, L1, L[i - 2]
             L3Date, L2Date, L1Date = L2Date, L1Date, date_ints[i - 2]
             BBBNO, BBNO, BNO = BBNO, BNO, i
-            if L1Date > H1Date:
+            if L1Date >= H1Date:
                 if H2 > 0 and L2 > 0 and ANO >= 2 and BNO >= 2:
-                    wave_segments.append(
-                        {"x0": date_strs[ANO - 2], "y0": H1, "x1": date_strs[BNO - 2], "y1": L1}
-                    )
+                    wave_segments.append({"i0": ANO - 2, "y0": float(H1), "i1": BNO - 2, "y1": float(L1)})
                 value71 = 2
 
-    # 8. 附圖指標：成交金額 55MA、威廉五五、乖離熱度、資券與十大未沖
+    # 8. 附圖指標
     df["Amount_MA55"] = df["Amount"].rolling(55).mean()
 
     hh55 = pd.Series(H).rolling(55).max()
@@ -541,613 +630,967 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
     b21 = (s_c / s_c.rolling(21).mean() - 1.0) * 100.0
     b55 = (s_c / s_c.rolling(55).mean() - 1.0) * 100.0
     df["HeatBias"] = b8 + b21 + b55
+    df["HeatHot"] = np.where((df["HeatBias"] > 50) & (df["HeatBias"] > df["HeatBias"].shift(1)), df["HeatBias"], np.nan)
 
     if "MarginAmount" in df.columns:
-        df["MarginAmount_MA20"] = df["MarginAmount"].rolling(20).mean()
+        df["MarginDiff"] = df["MarginAmount"].diff().fillna(0.0)
         df["MarginRatio5"] = (df["MarginAmount"] / df["Amount"].replace(0, np.nan)).rolling(5).mean()
+    else:
+        df["MarginAmount"] = np.nan
+        df["MarginDiff"] = np.nan
+        df["MarginRatio5"] = np.nan
+
     if "ShortShares" in df.columns:
         df["ShortBench21"] = df["ShortShares"].shift(1).rolling(21).max()
+    else:
+        df["ShortShares"] = np.nan
+        df["ShortBench21"] = np.nan
 
     if "TAIFEX_Buy" in df.columns and "TAIFEX_Sell" in df.columns:
-        v11 = df["TAIFEX_Buy"].astype(float)
-        v12 = df["TAIFEX_Sell"].astype(float) * -1.0
+        v11 = df["TAIFEX_Buy"].astype(float).values
+        v12 = df["TAIFEX_Sell"].astype(float).values * -1.0
         v61 = v11 + v12
         ma8 = s_c.rolling(8).mean()
-        v62 = np.where(ma8 >= ma8.shift(1), np.where(v61 >= 0, v61, 0.0), np.where(v61 <= 0, v61, 0.0))
-        v62_ma13 = pd.Series(v62).rolling(13).mean()
+        ma8_up = (ma8 >= ma8.shift(1)).values
+        valid_v61 = ~np.isnan(v61)
+        v62 = np.where(
+            ~valid_v61,
+            np.nan,
+            np.where(ma8_up, np.where(v61 >= 0, v61, 0.0), np.where(v61 <= 0, v61, 0.0)),
+        )
+        v62_ma13 = pd.Series(v62).rolling(13).mean().values
         df["TAIFEX_BuyPlot"] = v11
         df["TAIFEX_SellPlot"] = v12
-        df["FutureDemand"] = np.where(v62_ma13 < 0, v62_ma13 * 8.0, 0.0)
+        df["FutureDemand"] = np.where(np.isnan(v62_ma13), np.nan, np.where(v62_ma13 < 0, v62_ma13 * 8.0, 0.0))
+    else:
+        df["TAIFEX_BuyPlot"] = np.nan
+        df["TAIFEX_SellPlot"] = np.nan
+        df["FutureDemand"] = np.nan
 
     df["DateStr"] = date_strs
-    return df, wave_segments, meta
+    wds = ["一", "二", "三", "四", "五", "六", "日"]
+    df["Weekday"] = df["Date"].dt.day_of_week.map(lambda i: wds[i])
+    return df, wave_segments
 
 
 # ==============================================================================
-# 四、Plotly 繪圖模組
+# 四、ECharts XQ 風格看盤元件（與 app.py 視覺完全一致）
 # ==============================================================================
-def add_zone_overlay(fig, x_vals, y_low, y_high, fillcolor, marker_symbol, marker_color, name, row=1):
-    """繪製起跳／起墜區域：半透明色帶＋三角標記"""
-    valid = (~np.isnan(y_low)) & (~np.isnan(y_high))
-    i, n = 0, len(x_vals)
-    first_legend = True
-    while i < n:
-        if not valid[i]:
-            i += 1
+def _num_or_none(v, digits: int = 2):
+    if v is None or pd.isna(v) or np.isinf(v):
+        return None
+    return round(float(v), digits)
+
+
+ECHARTS_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8"/>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<style>
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:#000; color:#E8EAED; font-family:"Microsoft JhengHei",Consolas,monospace; overflow:hidden; user-select:none; }
+  .wrapper { width:100%; height:__WRAPPER_H__px; display:flex; flex-direction:column; background:#000; border:1px solid #3A3D45; }
+  .top-header { height:34px; background:#08090C; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; justify-content:space-between; font-size:14px; white-space:nowrap; overflow:hidden; }
+  .top-left { display:flex; align-items:center; gap:10px; overflow:hidden; }
+  .stock-title { color:#FFD54F; font-weight:700; font-size:15px; }
+  .tag-mode { color:#82B1FF; background:#132036; border:1px solid #2B4570; padding:1px 6px; border-radius:3px; font-size:12px; font-weight:700; }
+  .date-txt { color:#FFF; font-weight:700; }
+  .kv-lbl { color:#C5CAE9; margin-right:2px; }
+  .val-up { color:#FF4444; font-weight:700; }
+  .val-dn { color:#00E676; font-weight:700; }
+  .val-eq { color:#FFF; font-weight:700; }
+  .btn-toggle { background:#1E2430; color:#FFF; border:1px solid #5C667A; border-radius:3px; padding:3px 9px; font-size:12px; cursor:pointer; flex-shrink:0; }
+  .btn-toggle:hover { background:#2A3242; }
+  .ind-bar { height:26px; background:#000; border-bottom:1px solid #2B1A1A; padding:0 10px; display:flex; align-items:center; gap:14px; font-size:12.5px; font-weight:700; white-space:nowrap; overflow:hidden; }
+  .ind-empty { color:#788192; font-weight:400; font-size:12px; }
+  .chart-area { position:relative; width:100%; height:__CHART_H__px; background:#000; }
+  #main-chart { width:100%; height:100%; }
+  .sub-strip { position:absolute; left:0; right:70px; height:24px; background:rgba(12,13,18,0.94); border-top:1px solid #7A2929; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; gap:12px; font-size:12.5px; pointer-events:none; z-index:5; white-space:nowrap; overflow:hidden; }
+  .b-tag { color:#B0BEC5; }
+  .b-stat { color:#D0D4DC; }
+  .b-name { background:#191D26; border:1px solid #4A5162; color:#FFF; padding:1px 8px; font-weight:700; border-radius:2px; }
+  #inquiry-box { display:none; position:absolute; top:20px; left:58%; width:255px; background:rgba(8,9,12,0.96); border:2px solid #9AA0A6; box-shadow:0 6px 22px rgba(0,0,0,0.85); z-index:20; font-size:12px; }
+  .inq-header { background:linear-gradient(180deg,#CFD6DF,#99A3B0); color:#111; font-weight:700; padding:3px 8px; display:flex; justify-content:space-between; align-items:center; cursor:move; }
+  .inq-close { background:#D32F2F; color:#FFF; border:none; width:18px; height:18px; line-height:16px; font-weight:700; cursor:pointer; border-radius:2px; }
+  .inq-body { padding:4px 8px 6px 8px; }
+  .inq-row { display:flex; justify-content:space-between; align-items:center; padding:1px 0; border-bottom:1px solid #1C1F26; }
+  .inq-row:last-child { border-bottom:none; }
+  .inq-lbl { color:#CFD8DC; }
+  .inq-val { color:#FFF; font-family:Consolas,monospace; font-weight:700; }
+  .inq-sep { height:1px; background:#454A54; margin:3px 0; }
+  .inq-grp { border:1px solid #7A2929; background:rgba(30,12,12,0.35); padding:2px 5px; margin-top:3px; }
+  .inq-grp-title { color:#FFD54F; font-size:11px; font-weight:700; border-bottom:1px solid #3A2222; padding-bottom:1px; margin-bottom:1px; }
+</style>
+</head>
+<body>
+<div class="wrapper">
+  <div class="top-header">
+    <div class="top-left" id="top-info"></div>
+    <button class="btn-toggle" id="toggle-inq-btn">開啟 查價視窗</button>
+  </div>
+  <div class="ind-bar" id="ind-bar"></div>
+  <div class="chart-area">
+    <div id="main-chart"></div>
+    __STRIPS_HTML__
+    <div id="inquiry-box">
+      <div class="inq-header" id="inq-drag-handle">
+        <span>查價</span>
+        <button class="inq-close" id="inq-close-btn">×</button>
+      </div>
+      <div class="inq-body" id="inq-body"></div>
+    </div>
+  </div>
+</div>
+<script>
+const P = __DATA_JSON__;
+const records = P.records;
+const activeMain = P.activeMain;
+const activeSubs = P.activeSubs;
+const layout = P.layout;
+const dates = records.map(r => r.date);
+const ohlc = records.map(r => [r.open, r.close, r.low, r.high]);
+
+const fNum = (v, d=2) => (v===null||v===undefined||Number.isNaN(v)) ? "--" : Number(v).toLocaleString("en-US", {minimumFractionDigits:d, maximumFractionDigits:d});
+const fInt = v => (v===null||v===undefined||Number.isNaN(v)) ? "--" : Math.round(v).toLocaleString("en-US");
+const fSInt = v => (v===null||v===undefined||Number.isNaN(v)) ? "--" : ((Math.round(v)>0?"+":"") + Math.round(v).toLocaleString("en-US"));
+const fAmt = v => {
+  if (v===null||v===undefined||Number.isNaN(v)) return "--";
+  const a = Math.abs(v);
+  if (a >= 1e8) return (v/1e8).toLocaleString("en-US", {minimumFractionDigits:2, maximumFractionDigits:2}) + " 億";
+  if (a >= 1e4) return Math.round(v/1e4).toLocaleString("en-US") + " 萬";
+  return Math.round(v).toLocaleString("en-US");
+};
+const amtAxisFmt = v => {
+  const a = Math.abs(v);
+  if (a >= 1e9) return Math.round(v/1e9) + "B";
+  if (a >= 1e8) return (v/1e8).toFixed(1) + "億";
+  if (a >= 1e4) return Math.round(v/1e4) + "萬";
+  return String(Math.round(v));
+};
+const kAxisFmt = v => Math.abs(v) >= 1000 ? (v/1000).toFixed(Math.abs(v)>=10000?0:1) + "K" : String(Math.round(v));
+const pCls = (v, r) => (v===null||r===null||r===undefined) ? "val-eq" : (v>r ? "val-up" : (v<r ? "val-dn" : "val-eq"));
+const arr = up => up ? '<span style="color:#FF4444;margin-left:2px;">↑</span>' : '<span style="color:#00E676;margin-left:2px;">↓</span>';
+
+function hasMain(name) { return activeMain.includes(name); }
+
+function updatePanels(idx) {
+  if (idx < 0 || idx >= records.length) return;
+  const r = records[idx], prev = idx > 0 ? records[idx - 1] : null, ref = r.prevClose;
+  const cCls = r.change > 0 ? "val-up" : (r.change < 0 ? "val-dn" : "val-eq");
+  const sg = r.change > 0 ? "+" : "";
+  const cTxt = r.change === null ? "--" : `${sg}${fNum(r.change)} (${sg}${fNum(r.changePct)}%)`;
+  const volHtml = P.isStock
+    ? `<span><span class="kv-lbl">量</span><span class="val-eq">${fInt(r.vol)} 張</span></span>`
+    : `<span><span class="kv-lbl">額</span><span class="val-eq">${fAmt(r.amount)}</span></span>`;
+
+  document.getElementById("top-info").innerHTML =
+    `<span class="stock-title">${P.titleName}</span>` +
+    `<span class="tag-mode">${P.tagLabel}</span>` +
+    `<span class="date-txt">${r.date}</span>` +
+    `<span><span class="kv-lbl">開</span><span class="${pCls(r.open, ref)}">${fNum(r.open)}</span></span>` +
+    `<span><span class="kv-lbl">高</span><span class="${pCls(r.high, ref)}">${fNum(r.high)}</span></span>` +
+    `<span><span class="kv-lbl">低</span><span class="${pCls(r.low, ref)}">${fNum(r.low)}</span></span>` +
+    `<span><span class="kv-lbl">收</span><span class="${pCls(r.close, ref)}">${fNum(r.close)}${P.isStock ? " 元" : " 點"}</span></span>` +
+    volHtml +
+    `<span class="${cCls}">${cTxt}</span>`;
+
+  // 主圖指標數值條
+  const indItems = [];
+  if (hasMain("當月均價")) {
+    const up = prev && prev.mavg !== null && r.mavg !== null ? r.mavg >= prev.mavg : null;
+    indItems.push(`<span style="color:#FFEB3B">當月均價 ${fNum(r.mavg, P.dec)}${up!==null?arr(up):""}</span>`);
+  }
+  if (hasMain("扣底白線")) {
+    indItems.push(`<span style="color:#FFFFFF">扣底白線 ${fNum(r.deduct, P.dec)}</span>`);
+  }
+  if (hasMain("上升季線") || hasMain("下降季線")) {
+    const isUp = r.ma55Up !== null && (prev ? (prev.ma55 === null || r.ma55 > prev.ma55) : true);
+    const col = isUp ? "#FF00FF" : "#00E5FF";
+    indItems.push(`<span style="color:${col}">季線55 ${fNum(r.ma55, P.dec)}${r.ma55!==null?arr(isUp):""}</span>`);
+  }
+  if (hasMain("起跳區域")) {
+    indItems.push(`<span style="color:#CFD8DC">起跳區域 ${r.ju !== null ? fNum(r.ju, P.dec) : "N/A"}</span>`);
+  }
+  if (hasMain("起墜區域")) {
+    indItems.push(`<span style="color:#CFD8DC">起墜區域 ${r.jd !== null ? fNum(r.jd, P.dec) : "N/A"}</span>`);
+  }
+  if (hasMain("恐慌下軌")) {
+    indItems.push(`<span style="color:#9E9E9E">恐慌下軌 ${fNum(r.panic, P.dec)}</span>`);
+  }
+  if (hasMain("中心軸線 (1.00)")) {
+    indItems.push(`<span style="color:#BA68C8">中心軸線 ${fNum(r.cmid, P.dec)}</span>`);
+  }
+  if (hasMain("中心上軌 (1.13)")) {
+    indItems.push(`<span style="color:#EF9A9A">中心上軌 ${fNum(r.cup, P.dec)}</span>`);
+  }
+  if (hasMain("波浪虛線")) {
+    indItems.push(`<span style="color:#E0E0E0">波浪虛線 ON</span>`);
+  }
+  if (hasMain("結算白框")) {
+    indItems.push(`<span style="color:#FFF59D">結算白框${r.settle ? " (本日結算)" : ""}</span>`);
+  }
+  if (hasMain("殺出蟄伏")) {
+    indItems.push(`<span style="color:#FFEE58">殺出蟄伏 ${r.ambush !== null ? fNum(r.ambush, P.dec) : "--"}</span>`);
+  }
+
+  document.getElementById("ind-bar").innerHTML = indItems.length > 0
+    ? indItems.join("")
+    : `<span class="ind-empty">主圖指標：目前預設清空（請從左側「主圖指標設定」自由勾選添加）</span>`;
+
+  // 附圖數值條 & 查價窗附圖區塊
+  const inqSubBlocks = [];
+  activeSubs.forEach((mode, i) => {
+    const el = document.getElementById(`strip-${i}`);
+    let statHtml = "";
+    let grpRows = "";
+
+    if (mode === "成交金額") {
+      const cls = r.close >= r.open ? "val-up" : "val-dn";
+      statHtml = `<span class="b-stat">成交金額 <span class="${cls}">${fAmt(r.amount)}</span></span><span class="b-stat">55MA <span style="color:#FFEB3B;font-weight:700;">${fAmt(r.amt55)}</span></span>`;
+      grpRows = `<div class="inq-row"><span class="inq-lbl">成交金額</span><span class="inq-val ${cls}">${fAmt(r.amount)}</span></div><div class="inq-row"><span class="inq-lbl">55日均額</span><span class="inq-val" style="color:#FFEB3B;">${fAmt(r.amt55)}</span></div>`;
+    } else if (mode === "融資金額") {
+      const cls = r.mDiff >= 0 ? "val-up" : "val-dn";
+      statHtml = `<span class="b-stat">融資餘額 <span class="${cls}">${fAmt(r.mAmt)}</span></span><span class="b-stat">增減 <span class="${cls}">${r.mDiff!==null ? (r.mDiff>0?"+":"") + fAmt(r.mDiff) : "--"}</span></span>`;
+      grpRows = `<div class="inq-row"><span class="inq-lbl">融資餘額</span><span class="inq-val ${cls}">${fAmt(r.mAmt)}</span></div><div class="inq-row"><span class="inq-lbl">單日增減</span><span class="inq-val ${cls}">${r.mDiff!==null ? (r.mDiff>0?"+":"") + fAmt(r.mDiff) : "--"}</span></div>`;
+    } else if (mode === "融資比率") {
+      statHtml = `<span class="b-stat">融資比率(5MA) <span style="color:#FFCA28;font-weight:700;">${fNum(r.mRatio, 3)}</span></span>`;
+      grpRows = `<div class="inq-row"><span class="inq-lbl">融資比率(5MA)</span><span class="inq-val" style="color:#FFCA28;">${fNum(r.mRatio, 3)}</span></div>`;
+    } else if (mode === "融券張數") {
+      statHtml = `<span class="b-stat">融券餘張 <span style="color:#29B6F6;font-weight:700;">${fInt(r.shortSh)}</span></span><span class="b-stat">21日基準 <span style="color:#FF7043;font-weight:700;">${fInt(r.short21)}</span></span>`;
+      grpRows = `<div class="inq-row"><span class="inq-lbl">融券餘張</span><span class="inq-val" style="color:#29B6F6;">${fInt(r.shortSh)}</span></div><div class="inq-row"><span class="inq-lbl">融券基準</span><span class="inq-val" style="color:#FF7043;">${fInt(r.short21)}</span></div>`;
+    } else if (mode === "威廉五五") {
+      const cls = r.w55 >= 0 ? "val-up" : "val-dn";
+      statHtml = `<span class="b-stat">威廉五五 <span class="${cls}">${r.w55!==null ? (r.w55>0?"+":"") + fNum(r.w55, 2) : "--"}</span></span>`;
+      grpRows = `<div class="inq-row"><span class="inq-lbl">威廉五五</span><span class="inq-val ${cls}">${r.w55!==null ? (r.w55>0?"+":"") + fNum(r.w55, 2) : "--"}</span></div>`;
+    } else if (mode === "十大未沖") {
+      statHtml = `<span class="b-stat">衍買未沖 <span class="val-up">${fInt(r.txBuy)}</span></span><span class="b-stat">衍賣未沖 <span class="val-dn">${fInt(r.txSell)}</span></span><span class="b-stat">未來需求 <span style="color:#FFC107;font-weight:700;">${fInt(r.fDem)}</span></span>`;
+      grpRows = `<div class="inq-row"><span class="inq-lbl">衍買未沖</span><span class="inq-val val-up">${fInt(r.txBuy)}</span></div><div class="inq-row"><span class="inq-lbl">衍賣未沖</span><span class="inq-val val-dn">${fInt(r.txSell)}</span></div><div class="inq-row"><span class="inq-lbl">未來需求</span><span class="inq-val" style="color:#FFC107;">${fInt(r.fDem)}</span></div>`;
+    } else if (mode === "乖離熱度") {
+      const cls = r.heat > 50 ? "val-up" : "val-eq";
+      statHtml = `<span class="b-stat">乖離總和(8+21+55) <span class="${cls}">${fNum(r.heat, 2)}</span></span><span class="b-stat">熱線 <span style="color:#FF9800;">55.00</span></span>`;
+      grpRows = `<div class="inq-row"><span class="inq-lbl">乖離總和</span><span class="inq-val ${cls}">${fNum(r.heat, 2)}</span></div>`;
+    }
+
+    if (el) {
+      el.innerHTML = `<span class="b-tag">合_大盤</span><span class="b-name">${mode}</span>${statHtml}`;
+    }
+    inqSubBlocks.push(`<div class="inq-grp"><div class="inq-grp-title">${mode}</div>${grpRows}</div>`);
+  });
+
+  // 查價視窗主內容
+  const mainRows = [];
+  if (hasMain("當月均價")) mainRows.push(`<div class="inq-row"><span class="inq-lbl" style="color:#FFEB3B;">當月均價</span><span class="inq-val">${fNum(r.mavg, P.dec)}</span></div>`);
+  if (hasMain("扣底白線")) mainRows.push(`<div class="inq-row"><span class="inq-lbl">扣底白線</span><span class="inq-val">${fNum(r.deduct, P.dec)}</span></div>`);
+  if (hasMain("上升季線") || hasMain("下降季線")) mainRows.push(`<div class="inq-row"><span class="inq-lbl" style="color:#FF00FF;">季線 55</span><span class="inq-val">${fNum(r.ma55, P.dec)}</span></div>`);
+  if (hasMain("起跳區域")) mainRows.push(`<div class="inq-row"><span class="inq-lbl">起跳區域</span><span class="inq-val">${r.ju!==null?fNum(r.ju, P.dec):"--"}</span></div>`);
+  if (hasMain("起墜區域")) mainRows.push(`<div class="inq-row"><span class="inq-lbl">起墜區域</span><span class="inq-val">${r.jd!==null?fNum(r.jd, P.dec):"--"}</span></div>`);
+  if (hasMain("恐慌下軌")) mainRows.push(`<div class="inq-row"><span class="inq-lbl" style="color:#9E9E9E;">恐慌下軌</span><span class="inq-val">${fNum(r.panic, P.dec)}</span></div>`);
+
+  document.getElementById("inq-body").innerHTML =
+    `<div class="inq-row"><span class="inq-lbl">時間</span><span class="inq-val">${r.date}(${r.wd})</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">商品</span><span class="inq-val" style="color:#FFD54F;">${P.titleName}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">開</span><span class="inq-val ${pCls(r.open, ref)}">${fNum(r.open)}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">高</span><span class="inq-val ${pCls(r.high, ref)}">${fNum(r.high)}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">低</span><span class="inq-val ${pCls(r.low, ref)}">${fNum(r.low)}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">收</span><span class="inq-val ${pCls(r.close, ref)}">${fNum(r.close)}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">漲跌</span><span class="inq-val ${cCls}">${r.change===null?"--":sg+fNum(r.change)}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">漲跌幅</span><span class="inq-val ${cCls}">${r.changePct===null?"--":sg+fNum(r.changePct)+"%"}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">${P.isStock?"成交量":"成交金額"}</span><span class="inq-val">${P.isStock?fInt(r.vol)+" 張":fAmt(r.amount)}</span></div>` +
+    (mainRows.length ? `<div class="inq-sep"></div>${mainRows.join("")}` : "") +
+    inqSubBlocks.join("");
+}
+
+// === 初始化 ECharts ===
+const chart = echarts.init(document.getElementById("main-chart"), null, { renderer: "canvas" });
+
+const grids = [{ left: 8, right: 70, top: layout.mainTop, height: layout.mainHeight }];
+layout.subGrids.forEach(sg => {
+  grids.push({ left: 8, right: 70, top: sg.top, height: sg.height });
+});
+
+const totalGrids = grids.length;
+const allXIndices = Array.from({ length: totalGrids }, (_, i) => i);
+
+const xAxes = allXIndices.map(idx => ({
+  type: "category",
+  gridIndex: idx,
+  data: dates,
+  boundaryGap: true,
+  axisLine: { lineStyle: { color: "#444854" } },
+  axisTick: { show: idx === totalGrids - 1 },
+  axisLabel: { show: idx === totalGrids - 1, color: "#CFD8DC", fontSize: 11 },
+  splitLine: { show: true, lineStyle: { color: "#1C1E24", width: 1 } },
+  axisPointer: { label: { show: idx === totalGrids - 1, backgroundColor: "#2962FF", color: "#FFF" } }
+}));
+
+const yAxes = [
+  {
+    gridIndex: 0,
+    position: "right",
+    scale: true,
+    axisLabel: { color: "#FFF", fontSize: 11.5, formatter: v => P.isStock ? v.toFixed(1) : Math.round(v) },
+    splitLine: { lineStyle: { color: "#221A1A" } },
+    axisLine: { show: true, lineStyle: { color: "#444854" } }
+  },
+  {
+    gridIndex: 0,
+    position: "left",
+    min: 0,
+    max: 1,
+    show: false
+  }
+];
+
+const series = [];
+
+// 1. 主圖：結算白框（底層 z=1）
+if (hasMain("結算白框")) {
+  series.push({
+    name: "結算白框",
+    type: "bar",
+    xAxisIndex: 0,
+    yAxisIndex: 1,
+    barWidth: "92%",
+    silent: true,
+    z: 1,
+    data: records.map(r => r.settle ? 1 : null),
+    itemStyle: { color: "rgba(255,255,255,0.08)", borderColor: "rgba(255,255,255,0.85)", borderWidth: 1.2 }
+  });
+}
+
+// 2. 主圖：K線（含高低價標註＋選配波浪虛線）
+const kSeries = {
+  name: "K線",
+  type: "candlestick",
+  xAxisIndex: 0,
+  yAxisIndex: 0,
+  z: 5,
+  data: ohlc,
+  itemStyle: { color: "#FF3B30", color0: "#00E676", borderColor: "#FF3B30", borderColor0: "#00E676" },
+  markPoint: {
+    symbol: "none",
+    label: { color: "#FFF", fontSize: 12, fontWeight: "bold", backgroundColor: "rgba(0,0,0,0.65)", padding: [1, 4] },
+    data: [
+      { type: "max", valueDim: "highest", label: { position: "top", formatter: p => P.isStock ? p.value.toFixed(2) : Math.round(p.value) } },
+      { type: "min", valueDim: "lowest", label: { position: "bottom", formatter: p => P.isStock ? p.value.toFixed(2) : Math.round(p.value) } }
+    ]
+  }
+};
+
+if (hasMain("波浪虛線") && P.waves.length > 0) {
+  kSeries.markLine = {
+    silent: true,
+    symbol: ["none", "none"],
+    animation: false,
+    lineStyle: { color: "#FFFFFF", width: 1.4, type: "dotted" },
+    label: { show: false },
+    data: P.waves.map(w => [{ coord: [w.x0, w.y0] }, { coord: [w.x1, w.y1] }])
+  };
+}
+series.push(kSeries);
+
+// 3. 主圖：其餘自行添加之指標
+if (hasMain("當月均價")) {
+  series.push({ name: "當月均價", type: "line", xAxisIndex: 0, yAxisIndex: 0, z: 6, connectNulls: false, showSymbol: false, data: records.map(r => r.mavg), lineStyle: { color: "#FFEB3B", width: 1.5, type: "dotted" } });
+}
+if (hasMain("扣底白線")) {
+  series.push({ name: "扣底白線", type: "line", xAxisIndex: 0, yAxisIndex: 0, z: 6, connectNulls: false, showSymbol: false, data: records.map(r => r.deduct), lineStyle: { color: "#FFFFFF", width: 1.4, type: "dashed" } });
+}
+if (hasMain("上升季線")) {
+  series.push({ name: "上升季線", type: "line", xAxisIndex: 0, yAxisIndex: 0, z: 6, connectNulls: false, showSymbol: false, data: records.map(r => r.ma55Up), lineStyle: { color: "#FF00FF", width: 2.0 } });
+}
+if (hasMain("下降季線")) {
+  series.push({ name: "下降季線", type: "line", xAxisIndex: 0, yAxisIndex: 0, z: 6, connectNulls: false, showSymbol: false, data: records.map(r => r.ma55Dn), lineStyle: { color: "#00E5FF", width: 2.0 } });
+}
+if (hasMain("恐慌下軌")) {
+  series.push({ name: "恐慌下軌", type: "line", xAxisIndex: 0, yAxisIndex: 0, z: 6, connectNulls: false, showSymbol: false, data: records.map(r => r.panic), lineStyle: { color: "#9E9E9E", width: 1.5, type: "dotted" } });
+}
+if (hasMain("中心軸線 (1.00)")) {
+  series.push({ name: "中心軸線", type: "line", xAxisIndex: 0, yAxisIndex: 0, z: 6, connectNulls: false, showSymbol: false, data: records.map(r => r.cmid), lineStyle: { color: "#BA68C8", width: 1.3 } });
+}
+if (hasMain("中心上軌 (1.13)")) {
+  series.push({ name: "中心上軌", type: "line", xAxisIndex: 0, yAxisIndex: 0, z: 6, connectNulls: false, showSymbol: false, data: records.map(r => r.cup), lineStyle: { color: "#EF9A9A", width: 1.2, type: "dashed" } });
+}
+if (hasMain("起跳區域")) {
+  series.push({
+    name: "起跳區域",
+    type: "scatter",
+    xAxisIndex: 0,
+    yAxisIndex: 0,
+    z: 7,
+    symbol: "path://M0,-6 L5,4 L-5,4 Z",
+    symbolSize: 7,
+    itemStyle: { color: "transparent", borderColor: "#B0BEC5", borderWidth: 1.2 },
+    data: records.map(r => r.ju)
+  });
+}
+if (hasMain("起墜區域")) {
+  series.push({
+    name: "起墜區域",
+    type: "scatter",
+    xAxisIndex: 0,
+    yAxisIndex: 0,
+    z: 7,
+    symbol: "path://M-5,-4 L5,-4 L0,6 Z",
+    symbolSize: 7,
+    itemStyle: { color: "transparent", borderColor: "#B0BEC5", borderWidth: 1.2 },
+    data: records.map(r => r.jd)
+  });
+}
+if (hasMain("殺出蟄伏")) {
+  series.push({
+    name: "殺出蟄伏",
+    type: "scatter",
+    xAxisIndex: 0,
+    yAxisIndex: 0,
+    z: 8,
+    symbol: "triangle",
+    symbolSize: 11,
+    itemStyle: { color: "#FFEE58", borderColor: "#000", borderWidth: 1 },
+    data: records.map(r => r.ambush)
+  });
+}
+
+// 4. 附圖 1~3
+activeSubs.forEach((mode, i) => {
+  const gIdx = i + 1;
+  const yIdx = 2 + i;
+  const baseY = {
+    gridIndex: gIdx,
+    position: "right",
+    scale: true,
+    splitNumber: 3,
+    axisLabel: { color: "#CFD8DC", fontSize: 11 },
+    splitLine: { lineStyle: { color: "#1B1D24" } },
+    axisLine: { show: true, lineStyle: { color: "#444854" } }
+  };
+
+  if (mode === "成交金額") {
+    baseY.scale = false;
+    baseY.axisLabel.formatter = amtAxisFmt;
+    yAxes.push(baseY);
+    series.push({
+      name: "成交金額",
+      type: "bar",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      barMaxWidth: 8,
+      data: records.map(r => ({ value: r.amount, itemStyle: { color: r.close >= r.open ? "#FF3B30" : "#00E676" } }))
+    });
+    series.push({
+      name: "成交金額55MA",
+      type: "line",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      showSymbol: false,
+      data: records.map(r => r.amt55),
+      lineStyle: { color: "#FFEB3B", width: 1.5 }
+    });
+  } else if (mode === "融資金額") {
+    baseY.axisLabel.formatter = amtAxisFmt;
+    yAxes.push(baseY);
+    series.push({
+      name: "融資金額",
+      type: "bar",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      barMaxWidth: 8,
+      data: records.map(r => ({ value: r.mAmt, itemStyle: { color: (r.mDiff !== null && r.mDiff >= 0) ? "#FF3B30" : "#00E676" } }))
+    });
+  } else if (mode === "融資比率") {
+    baseY.axisLabel.formatter = v => Number(v).toFixed(2);
+    yAxes.push(baseY);
+    series.push({
+      name: "融資比率",
+      type: "line",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      showSymbol: false,
+      data: records.map(r => r.mRatio),
+      lineStyle: { color: "#FFCA28", width: 1.7 }
+    });
+  } else if (mode === "融券張數") {
+    baseY.axisLabel.formatter = kAxisFmt;
+    yAxes.push(baseY);
+    series.push({
+      name: "融券餘張",
+      type: "bar",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      barMaxWidth: 8,
+      data: records.map(r => r.shortSh),
+      itemStyle: { color: "#29B6F6" }
+    });
+    series.push({
+      name: "融券基準",
+      type: "line",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      showSymbol: false,
+      data: records.map(r => r.short21),
+      lineStyle: { color: "#FF7043", width: 1.4, type: "dotted" }
+    });
+  } else if (mode === "威廉五五") {
+    baseY.scale = false;
+    baseY.min = -55;
+    baseY.max = 55;
+    baseY.interval = 50;
+    baseY.axisLabel.formatter = v => String(Math.round(v));
+    yAxes.push(baseY);
+    series.push({
+      name: "威廉五五",
+      type: "bar",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      barMaxWidth: 8,
+      data: records.map(r => ({ value: r.w55, itemStyle: { color: (r.w55 !== null && r.w55 >= 0) ? "#FF3B30" : "#00E676" } })),
+      markLine: { silent: true, symbol: "none", lineStyle: { color: "#555B66", type: "dashed", width: 1 }, label: { show: false }, data: [{ yAxis: 0 }] }
+    });
+  } else if (mode === "十大未沖") {
+    baseY.scale = false;
+    baseY.axisLabel.formatter = kAxisFmt;
+    yAxes.push(baseY);
+    series.push({
+      name: "衍買未沖",
+      type: "bar",
+      stack: "taifex",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      barMaxWidth: 8,
+      data: records.map(r => r.txBuy),
+      itemStyle: { color: "rgba(255,59,48,0.8)" },
+      markLine: { silent: true, symbol: "none", lineStyle: { color: "#555B66", type: "dashed", width: 1 }, label: { show: false }, data: [{ yAxis: 0 }] }
+    });
+    series.push({
+      name: "衍賣未沖",
+      type: "bar",
+      stack: "taifex",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      barMaxWidth: 8,
+      data: records.map(r => r.txSell),
+      itemStyle: { color: "rgba(0,230,118,0.8)" }
+    });
+    series.push({
+      name: "未來需求",
+      type: "line",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      showSymbol: false,
+      data: records.map(r => r.fDem),
+      lineStyle: { color: "#FFC107", width: 1.4 },
+      areaStyle: { color: "rgba(255,193,7,0.32)" }
+    });
+  } else if (mode === "乖離熱度") {
+    baseY.axisLabel.formatter = v => String(Math.round(v));
+    yAxes.push(baseY);
+    series.push({
+      name: "乖離總和",
+      type: "line",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      showSymbol: false,
+      data: records.map(r => r.heat),
+      lineStyle: { color: "#29B6F6", width: 1.5 },
+      markLine: {
+        silent: true,
+        symbol: "none",
+        label: { show: false },
+        data: [
+          { yAxis: 55, lineStyle: { color: "#FF9800", type: "dashed", width: 1 } },
+          { yAxis: 0, lineStyle: { color: "#555B66", type: "dashed", width: 1 } }
+        ]
+      }
+    });
+    series.push({
+      name: "過熱區",
+      type: "line",
+      xAxisIndex: gIdx,
+      yAxisIndex: yIdx,
+      showSymbol: false,
+      connectNulls: false,
+      data: records.map(r => r.heatHot),
+      lineStyle: { color: "#FF5252", width: 1.8 },
+      areaStyle: { color: "rgba(255,82,82,0.35)" }
+    });
+  }
+});
+
+chart.setOption({
+  backgroundColor: "#000",
+  animation: false,
+  axisPointer: {
+    link: [{ xAxisIndex: "all" }],
+    lineStyle: { color: "#9AA0A6", width: 1, type: "dashed" },
+    crossStyle: { color: "#9AA0A6", width: 1, type: "dashed" }
+  },
+  tooltip: {
+    trigger: "axis",
+    axisPointer: { type: "cross" },
+    backgroundColor: "transparent",
+    borderWidth: 0,
+    extraCssText: "display:none !important;",
+    formatter: () => ""
+  },
+  grid: grids,
+  xAxis: xAxes,
+  yAxis: yAxes,
+  dataZoom: [
+    { type: "inside", xAxisIndex: allXIndices, start: 0, end: 100 },
+    {
+      type: "slider",
+      xAxisIndex: allXIndices,
+      bottom: 6,
+      height: 18,
+      borderColor: "#333844",
+      backgroundColor: "#0D0F14",
+      fillerColor: "rgba(64,196,255,0.2)",
+      textStyle: { color: "#CFD8DC", fontSize: 10 },
+      start: 0,
+      end: 100
+    }
+  ],
+  series
+});
+
+if (records.length > 0) updatePanels(records.length - 1);
+chart.on("updateAxisPointer", e => {
+  if (e.axesInfo && e.axesInfo.length > 0 && typeof e.axesInfo[0].value === "number") {
+    updatePanels(e.axesInfo[0].value);
+  }
+});
+window.addEventListener("resize", () => chart.resize());
+
+// 查價浮動視窗開關與拖曳
+const inqBox = document.getElementById("inquiry-box");
+const tBtn = document.getElementById("toggle-inq-btn");
+const setVis = v => {
+  inqBox.style.display = v ? "block" : "none";
+  tBtn.textContent = v ? "隱藏 查價視窗" : "開啟 查價視窗";
+};
+tBtn.addEventListener("click", () => setVis(inqBox.style.display === "none" || inqBox.style.display === ""));
+document.getElementById("inq-close-btn").addEventListener("click", () => setVis(false));
+let drag = false, ox = 0, oy = 0;
+document.getElementById("inq-drag-handle").addEventListener("mousedown", e => {
+  drag = true;
+  ox = e.clientX - inqBox.offsetLeft;
+  oy = e.clientY - inqBox.offsetTop;
+});
+document.addEventListener("mousemove", e => {
+  if (!drag) return;
+  const p = inqBox.parentElement;
+  inqBox.style.left = Math.max(0, Math.min(e.clientX - ox, p.clientWidth - inqBox.offsetWidth)) + "px";
+  inqBox.style.top = Math.max(0, Math.min(e.clientY - oy, p.clientHeight - inqBox.offsetHeight)) + "px";
+});
+document.addEventListener("mouseup", () => { drag = false; });
+</script>
+</body>
+</html>
+"""
+
+
+def render_lanxian_echarts(
+    title_name: str,
+    tag_label: str,
+    is_stock: bool,
+    df_calc: pd.DataFrame,
+    view_start: int,
+    wave_segments: list[dict],
+    active_main: list[str],
+    active_subs: list[str],
+) -> None:
+    df_view = df_calc.iloc[view_start:].reset_index(drop=True)
+    all_dates = df_calc["DateStr"].values
+
+    records = []
+    for _, r in df_view.iterrows():
+        records.append(
+            {
+                "date": r["DateStr"],
+                "wd": r["Weekday"],
+                "open": _num_or_none(r["Open"], 2),
+                "high": _num_or_none(r["High"], 2),
+                "low": _num_or_none(r["Low"], 2),
+                "close": _num_or_none(r["Close"], 2),
+                "prevClose": _num_or_none(r["PrevClose"], 2),
+                "change": _num_or_none(r["Change"], 2),
+                "changePct": _num_or_none(r["ChangePct"], 2),
+                "vol": _num_or_none(r["Volume"], 0),
+                "amount": _num_or_none(r["Amount"], 0),
+                "amt55": _num_or_none(r["Amount_MA55"], 0),
+                "settle": bool(r["IsSettlement"]),
+                "mavg": _num_or_none(r["MonthlyAvg"], 2),
+                "deduct": _num_or_none(r["DeductLine"], 2),
+                "ma55": _num_or_none(r["MA55"], 2),
+                "ma55Up": _num_or_none(r["MA55_Up"], 2),
+                "ma55Dn": _num_or_none(r["MA55_Down"], 2),
+                "ju": _num_or_none(r["JU_Line"], 2),
+                "jd": _num_or_none(r["JD_Line"], 2),
+                "panic": _num_or_none(r["PanicDown"], 2),
+                "cmid": _num_or_none(r["CenterMid"], 2),
+                "cup": _num_or_none(r["CenterUp"], 2),
+                "ambush": _num_or_none(r["Ambush"], 2),
+                "mAmt": _num_or_none(r["MarginAmount"], 0),
+                "mDiff": _num_or_none(r["MarginDiff"], 0),
+                "mRatio": _num_or_none(r["MarginRatio5"], 4),
+                "shortSh": _num_or_none(r["ShortShares"], 0),
+                "short21": _num_or_none(r["ShortBench21"], 0),
+                "w55": _num_or_none(r["Call_5W"], 2),
+                "txBuy": _num_or_none(r["TAIFEX_BuyPlot"], 0),
+                "txSell": _num_or_none(r["TAIFEX_SellPlot"], 0),
+                "fDem": _num_or_none(r["FutureDemand"], 0),
+                "heat": _num_or_none(r["HeatBias"], 2),
+                "heatHot": _num_or_none(r["HeatHot"], 2),
+            }
+        )
+
+    # 波浪虛線：左邊界精準線性裁切
+    waves_payload = []
+    for seg in wave_segments:
+        i0, y0, i1, y1 = seg["i0"], seg["y0"], seg["i1"], seg["y1"]
+        if i1 < view_start or i1 == i0:
             continue
-        j = i
-        while j < n and valid[j]:
-            j += 1
-        seg_x, seg_lo, seg_hi = x_vals[i:j], y_low[i:j], y_high[i:j]
-        fig.add_trace(
-            go.Scatter(x=seg_x, y=seg_lo, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"),
-            row=row,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=seg_x,
-                y=seg_hi,
-                mode="lines+markers",
-                line=dict(width=0),
-                marker=dict(symbol=marker_symbol, size=5, color=marker_color),
-                fill="tonexty",
-                fillcolor=fillcolor,
-                name=name,
-                showlegend=first_legend,
-                hovertemplate=f"{name}<br>基準: %{{y:,.2f}}<extra></extra>",
-            ),
-            row=row,
-            col=1,
-        )
-        first_legend = False
-        i = j
-
-
-def add_subplot_indicator(fig, df_view: pd.DataFrame, mode: str, row_idx: int, is_stock: bool):
-    x = df_view["DateStr"]
-    up_bar = df_view["Close"] >= df_view["Open"]
-    bar_colors = np.where(up_bar, "#e53935", "#00c853")
-
-    if mode == "成交金額":
-        fig.add_trace(
-            go.Bar(x=x, y=df_view["Amount"], marker_color=bar_colors, name="成交金額", showlegend=False),
-            row=row_idx,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=x,
-                y=df_view["Amount_MA55"],
-                mode="lines",
-                line=dict(color="#ffeb3b", width=1.6),
-                name="成交金額55MA",
-                showlegend=False,
-            ),
-            row=row_idx,
-            col=1,
-        )
-        fig.update_yaxes(title_text="成交金額", row=row_idx, col=1)
-
-    elif mode == "融資金額":
-        if "MarginAmount" not in df_view.columns or df_view["MarginAmount"].isna().all():
-            fig.add_annotation(
-                text="查無融資金額資料", xref="x domain", yref="y domain", x=0.5, y=0.5, showarrow=False, row=row_idx, col=1
-            )
-            return
-        m_diff = df_view["MarginAmount"].diff().fillna(0)
-        m_colors = np.where(m_diff >= 0, "#e53935", "#00c853")
-        fig.add_trace(
-            go.Bar(x=x, y=df_view["MarginAmount"], marker_color=m_colors, name="融資金額", showlegend=False),
-            row=row_idx,
-            col=1,
-        )
-        valid_m = df_view["MarginAmount"].dropna()
-        if len(valid_m) > 0:
-            fig.update_yaxes(
-                range=[valid_m.min() * 0.92, valid_m.max() * 1.04],
-                title_text="融資金額",
-                row=row_idx,
-                col=1,
-            )
-
-    elif mode == "融資比率":
-        if "MarginRatio5" not in df_view.columns or df_view["MarginRatio5"].isna().all():
-            fig.add_annotation(
-                text="查無融資比率資料", xref="x domain", yref="y domain", x=0.5, y=0.5, showarrow=False, row=row_idx, col=1
-            )
-            return
-        fig.add_trace(
-            go.Scatter(
-                x=x,
-                y=df_view["MarginRatio5"],
-                mode="lines",
-                line=dict(color="#ffca28", width=1.8),
-                name="融資比率(5MA)",
-                showlegend=False,
-            ),
-            row=row_idx,
-            col=1,
-        )
-        fig.update_yaxes(title_text="融資比率", row=row_idx, col=1)
-
-    elif mode == "融券張數":
-        if "ShortShares" not in df_view.columns or df_view["ShortShares"].isna().all():
-            fig.add_annotation(
-                text="查無融券張數資料", xref="x domain", yref="y domain", x=0.5, y=0.5, showarrow=False, row=row_idx, col=1
-            )
-            return
-        fig.add_trace(
-            go.Bar(x=x, y=df_view["ShortShares"], marker_color="#29b6f6", name="融券餘張", showlegend=False),
-            row=row_idx,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=x,
-                y=df_view["ShortBench21"],
-                mode="lines",
-                line=dict(color="#ff7043", width=1.4, dash="dot"),
-                name="融券基準(21高)",
-                showlegend=False,
-            ),
-            row=row_idx,
-            col=1,
-        )
-        fig.update_yaxes(title_text="融券張數", row=row_idx, col=1)
-
-    elif mode == "威廉五五":
-        w_vals = df_view["Call_5W"]
-        w_colors = np.where(w_vals >= 0, "#e53935", "#00c853")
-        fig.add_trace(
-            go.Bar(x=x, y=w_vals, marker_color=w_colors, name="威廉五五", showlegend=False),
-            row=row_idx,
-            col=1,
-        )
-        fig.add_hline(y=0, line_color="#888888", line_width=1, row=row_idx, col=1)
-        fig.update_yaxes(range=[-55, 55], title_text="威廉五五", row=row_idx, col=1)
-
-    elif mode == "十大未沖":
-        if is_stock or "TAIFEX_BuyPlot" not in df_view.columns or df_view["TAIFEX_BuyPlot"].isna().all():
-            msg = "「十大未沖」為台指期大盤專屬指標，請切換回大盤模式" if is_stock else "查無期交所十大未沖資料"
-            fig.add_annotation(
-                text=msg, xref="x domain", yref="y domain", x=0.5, y=0.5, showarrow=False, row=row_idx, col=1
-            )
-            return
-        fig.add_trace(
-            go.Bar(x=x, y=df_view["TAIFEX_BuyPlot"], marker_color="rgba(229,57,53,0.75)", name="衍買未沖", showlegend=False),
-            row=row_idx,
-            col=1,
-        )
-        fig.add_trace(
-            go.Bar(x=x, y=df_view["TAIFEX_SellPlot"], marker_color="rgba(0,200,83,0.75)", name="衍賣未沖", showlegend=False),
-            row=row_idx,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=x,
-                y=df_view["FutureDemand"],
-                mode="lines",
-                fill="tozeroy",
-                fillcolor="rgba(255, 193, 7, 0.35)",
-                line=dict(color="#ffc107", width=1.4),
-                name="未來需求",
-                showlegend=False,
-            ),
-            row=row_idx,
-            col=1,
-        )
-        fig.add_hline(y=0, line_color="#888888", line_width=1, row=row_idx, col=1)
-        fig.update_yaxes(title_text="十大未沖", row=row_idx, col=1)
-
-    elif mode == "乖離熱度":
-        heat = df_view["HeatBias"]
-        hot_y = np.where((heat > 50) & (heat > heat.shift(1)), heat, np.nan)
-        fig.add_trace(
-            go.Scatter(x=x, y=heat, mode="lines", line=dict(color="#29b6f6", width=1.6), name="乖離總和", showlegend=False),
-            row=row_idx,
-            col=1,
-        )
-        fig.add_trace(
-            go.Scatter(
-                x=x,
-                y=hot_y,
-                mode="lines",
-                fill="tozeroy",
-                fillcolor="rgba(255, 82, 82, 0.35)",
-                line=dict(color="#ff5252", width=2),
-                name="過熱區(>50遞增)",
-                showlegend=False,
-            ),
-            row=row_idx,
-            col=1,
-        )
-        fig.add_hline(y=55, line_color="#ff9800", line_dash="dash", line_width=1, row=row_idx, col=1)
-        fig.add_hline(y=0, line_color="#666666", line_width=1, row=row_idx, col=1)
-        fig.update_yaxes(title_text="乖離熱度", row=row_idx, col=1)
-
-
-# ==============================================================================
-# 五、Streamlit 主畫面（app4：蘭弦大盤）
-# ==============================================================================
-def render_app4():
-    st.title("📈 蘭弦大盤（app4）")
-    st.caption("大盤串接 證交所／櫃買中心／期交所 官方公開介面；個股串接 富邦 eBrokerDJ 歷史日線與資券。")
-
-    # --- 第一排：標的與顯示天數 ---
-    c1, c2, c3, c4 = st.columns([1.4, 1.3, 1.1, 1.0])
-    with c1:
-        target_mode = st.radio("標的類型", ["加權指數 (TSE)", "櫃買指數 (OTC)", "個股 (富邦)"], horizontal=True)
-    with c2:
-        if target_mode == "個股 (富邦)":
-            stock_id = st.text_input("台股代號", value="2330", max_chars=6).strip()
-            use_adj = st.checkbox("富邦還原日線", value=False)
-            taifex_contract = "所有契約"
+        if i0 < view_start:
+            t = (view_start - i0) / float(i1 - i0)
+            y_clip = y0 + t * (y1 - y0)
+            waves_payload.append({"x0": all_dates[view_start], "y0": round(y_clip, 2), "x1": all_dates[i1], "y1": round(y1, 2)})
         else:
-            stock_id = ""
-            use_adj = False
-            taifex_contract = st.selectbox("十大未沖契約", ["所有契約", "近月契約"], index=0)
-    with c3:
-        display_bars = st.slider("顯示 K 棒天數", min_value=60, max_value=200, value=140, step=10)
-    with c4:
-        st.write("")
-        if st.button("🔄 更新資料", use_container_width=True):
+            waves_payload.append({"x0": all_dates[i0], "y0": round(y0, 2), "x1": all_dates[i1], "y1": round(y1, 2)})
+
+    # 動態計算主圖與 0~3 組附圖像素高度
+    n_subs = len(active_subs)
+    main_top = 14
+    main_h = {0: 660, 1: 520, 2: 430, 3: 360}[n_subs]
+    sub_strip_h = 24
+    sub_plot_h = 132
+    sub_gap = 12
+
+    sub_grids = []
+    strips_html = []
+    cur_y = main_top + main_h + 14
+    for i in range(n_subs):
+        strips_html.append(f'<div class="sub-strip" id="strip-{i}" style="top:{cur_y}px;"></div>')
+        grid_top = cur_y + sub_strip_h + 4
+        sub_grids.append({"top": grid_top, "height": sub_plot_h})
+        cur_y = grid_top + sub_plot_h + sub_gap
+
+    chart_h = cur_y + 42
+    wrapper_h = chart_h + 62
+
+    payload = {
+        "titleName": title_name,
+        "tagLabel": tag_label,
+        "isStock": is_stock,
+        "dec": 2 if is_stock else 0,
+        "records": records,
+        "activeMain": active_main,
+        "activeSubs": active_subs,
+        "waves": waves_payload,
+        "layout": {
+            "mainTop": main_top,
+            "mainHeight": main_h,
+            "subGrids": sub_grids,
+        },
+    }
+
+    html_code = (
+        ECHARTS_HTML_TEMPLATE
+        .replace("__WRAPPER_H__", str(wrapper_h))
+        .replace("__CHART_H__", str(chart_h))
+        .replace("__STRIPS_HTML__", "\n    ".join(strips_html))
+        .replace("__DATA_JSON__", json.dumps(payload, ensure_ascii=False))
+    )
+    components.html(html_code, height=wrapper_h + 8, scrolling=False)
+
+
+# ==============================================================================
+# 五、Streamlit 主畫面（側邊欄控制＋右側全黑 XQ 看盤介面）
+# ==============================================================================
+def render_app4() -> None:
+    with st.sidebar:
+        st.markdown("#### 蘭弦大盤設定")
+        target_mode = st.radio(
+            "標的類型",
+            ["加權指數 (TSE)", "櫃買指數 (OTC)", "個股 (富邦)"],
+            key="lx_target_mode",
+        )
+
+        is_stock = target_mode == "個股 (富邦)"
+        stock_id, resolved_name = "", ""
+        use_adj = False
+        taifex_contract = "近月契約"
+
+        if is_stock:
+            directory = common.fetch_tw_stock_directory() if common is not None else {}
+            raw_q = st.text_input(
+                "股票代號或股名",
+                value="2330",
+                key="lx_stock_query",
+                placeholder="輸入代號或股名（如 2330、台積電）",
+            ).strip()
+            resolved_code, resolved_name, cands = resolve_stock_query(raw_q, directory)
+            if len(cands) > 1:
+                clabels = [f"{c} {n}" for c, n in cands]
+                resolved_code, resolved_name = cands[clabels.index(st.selectbox("找到多筆股票，請選擇", clabels, index=0))]
+            stock_id = resolved_code
+            if stock_id:
+                st.markdown(
+                    f'<div class="resolved-chip">查詢標的：{html_lib.escape(f"{stock_id} {resolved_name}".strip())}</div>',
+                    unsafe_allow_html=True,
+                )
+            use_adj = st.checkbox("使用富邦還原日線", value=False, key="lx_use_adj")
+        else:
+            taifex_contract = st.radio("十大未沖契約", ["近月契約", "所有契約"], horizontal=True, key="lx_tx_mode")
+
+        range_choice = st.selectbox(
+            "統計區間",
+            list(RANGE_BARS_MAP.keys()),
+            index=1,  # 預設：近 6 個月
+            key="lx_range_choice",
+        )
+        display_bars = RANGE_BARS_MAP[range_choice]
+
+        st.markdown("---")
+        st.markdown("#### 主圖指標設定")
+        active_main = st.multiselect(
+            "主圖疊加指標（預設清空，可自行添加）",
+            MAIN_INDICATOR_OPTIONS,
+            default=[],
+            placeholder="預設清空，點此自行添加...",
+            key="lx_active_main",
+        )
+
+        st.markdown("---")
+        st.markdown("#### 附圖指標設定（自由切換）")
+        st.markdown('<div class="subplot-label">附圖 1</div>', unsafe_allow_html=True)
+        sub1 = st.selectbox("附圖1", SUB_INDICATOR_OPTIONS, index=0, key="lx_sub1", label_visibility="collapsed")
+        st.markdown('<div class="subplot-label">附圖 2</div>', unsafe_allow_html=True)
+        sub2 = st.selectbox("附圖2", SUB_INDICATOR_OPTIONS, index=4, key="lx_sub2", label_visibility="collapsed")
+        st.markdown('<div class="subplot-label">附圖 3</div>', unsafe_allow_html=True)
+        sub3 = st.selectbox("附圖3", SUB_INDICATOR_OPTIONS, index=1, key="lx_sub3", label_visibility="collapsed")
+
+        st.markdown("---")
+        if st.button("清除快取並重新抓取", use_container_width=True, key="lx_refresh_btn"):
             st.cache_data.clear()
+            _get_margin_store().clear()
             st.rerun()
 
-    # --- 第二排：主圖自由切換 ＋ 附圖 1~3 自由切換 ---
-    st.markdown("---")
-    mc1, mc2, sc1, sc2, sc3 = st.columns([1.1, 1.1, 1.0, 1.0, 1.0])
-
-    with mc1:
-        main_mode = st.selectbox("主圖模式", ["主圖指標", "純K線（隱藏全部疊加）"], index=0)
-
-    with mc2:
-        st.write("")
-        panel_ctx = (
-            st.popover("☑️ 主圖指標切換", use_container_width=True)
-            if hasattr(st, "popover")
-            else st.expander("☑️ 主圖指標切換", expanded=False)
-        )
-        with panel_ctx:
-            st.caption("自由勾選主圖要顯示的指標")
-            show_settle = st.checkbox("結算白框", value=False)
-            show_mavg = st.checkbox("當月均價", value=True)
-            show_deduct = st.checkbox("扣底白線", value=True)
-            show_ma55_up = st.checkbox("上升季線", value=True)
-            show_ma55_down = st.checkbox("下降季線", value=True)
-            show_ju = st.checkbox("起跳區域", value=True)
-            show_jd = st.checkbox("起墜區域", value=True)
-            show_panic = st.checkbox("恐慌下軌 (0.92)", value=True)
-            st.divider()
-            show_wave = st.checkbox("波浪虛線", value=True)
-            show_center_mid = st.checkbox("中心軸線 (1.00)", value=False)
-            show_center_up = st.checkbox("中心上軌 (1.13)", value=False)
-            show_ambush = st.checkbox("殺出蟄伏", value=True)
-
-    sub_options = ["成交金額", "融資金額", "融資比率", "融券張數", "威廉五五", "十大未沖", "乖離熱度", "不顯示"]
-    with sc1:
-        sub1 = st.selectbox("附圖 1", sub_options, index=0)  # 預設：成交金額
-    with sc2:
-        sub2 = st.selectbox("附圖 2", sub_options, index=4)  # 預設：威廉五五
-    with sc3:
-        sub3 = st.selectbox("附圖 3", sub_options, index=1)  # 預設：融資金額
-
-    active_sub_list = [s for s in (sub1, sub2, sub3) if s != "不顯示"]
-    active_sub_set = set(active_sub_list)
-
+    active_subs = [s for s in (sub1, sub2, sub3) if s != "不顯示"]
+    active_sub_set = set(active_subs)
     need_margin = bool(active_sub_set & {"融資金額", "融資比率", "融券張數"})
-    need_taifex = "十大未沖" in active_sub_set
-    is_stock = target_mode == "個股 (富邦)"
+    need_taifex = ("十大未沖" in active_sub_set) and (not is_stock)
 
-    # --- 抓取資料 ---
-    with st.spinner("正在載入行情資料..."):
+    # --- 抓取行情資料（固定抓足 18 個月暖機，確保 89+13 日與 55MA 完整）---
+    with st.spinner("正在載入日線行情資料..."):
         if target_mode == "加權指數 (TSE)":
-            df = fetch_twse_index_and_turnover(months_back=12)
-            title_name = "加權指數 (TSE)"
+            df = fetch_twse_index_and_turnover(months_back=18)
+            title_name = "加權指數(TSE)"
+            tag_label = "日線圖"
         elif target_mode == "櫃買指數 (OTC)":
-            df = fetch_tpex_index_and_turnover(months_back=12)
-            title_name = "櫃買指數 (OTC)"
+            df = fetch_tpex_index_and_turnover(months_back=18)
+            title_name = "櫃買指數(OTC)"
+            tag_label = "日線圖"
         else:
             if not stock_id:
-                st.warning("請輸入台股代號。")
+                st.warning("找不到符合的股票，請在左側輸入正確台股代號或股名。")
                 return
-            df = fetch_fubon_kline(stock_id, adjusted=use_adj, count=320)
-            title_name = f"{stock_id}（富邦{'還原' if use_adj else ''}日線）"
+            df = fetch_fubon_kline(stock_id, adjusted=use_adj, count=420)
+            title_name = f"{resolved_name}({stock_id})" if resolved_name else f"個股({stock_id})"
+            tag_label = "富邦還原日線" if use_adj else "富邦日線圖"
 
     if df.empty or len(df) < 10:
-        st.error("無法取得行情資料，請檢查代號或稍後重試。")
+        st.error("無法取得行情資料，請確認代號是否正確或稍後再試。")
         return
 
     # --- 按需載入融資券 ---
     if need_margin:
         if is_stock:
             with st.spinner(f"載入富邦 {stock_id} 融資融券..."):
-                df_m = fetch_fubon_stock_margin(stock_id, days_back=360)
+                df_m = fetch_fubon_stock_margin(stock_id, days_back=480)
                 if not df_m.empty:
                     df = pd.merge(df, df_m, on="Date", how="left")
                     df["MarginAmount"] = df["MarginShares"] * df["Close"] * 1000.0
         else:
             fetch_dates = df["Date"].tail(display_bars + 25).tolist()
-            prog = st.progress(0, text="向交易所載入每日信用交易統計（首次載入後自動快取）...")
+            store = _get_margin_store()
+            mkt_key = "TWSE" if target_mode == "加權指數 (TSE)" else "TPEX"
+            uncached_cnt = sum(
+                1
+                for d in fetch_dates
+                if (mkt_key, d.strftime("%Y%m%d") if mkt_key == "TWSE" else d.strftime("%Y/%m/%d")) not in store
+            )
+            prog = (
+                st.progress(0, text=f"向交易所補齊 {uncached_cnt} 個交易日信用交易統計（完成後自動快取）...")
+                if uncached_cnt > 0
+                else None
+            )
             m_records = []
-            for idx, d in enumerate(fetch_dates):
-                info = (
-                    fetch_twse_margin_day(d.strftime("%Y%m%d"))
-                    if target_mode == "加權指數 (TSE)"
-                    else fetch_tpex_margin_day(d.strftime("%Y/%m/%d"))
-                )
+            fetched_now = 0
+            for d in fetch_dates:
+                d_key = d.strftime("%Y%m%d") if mkt_key == "TWSE" else d.strftime("%Y/%m/%d")
+                was_cached = (mkt_key, d_key) in store
+                info = fetch_twse_margin_day(d_key) if mkt_key == "TWSE" else fetch_tpex_margin_day(d_key)
                 if info:
                     m_records.append({"Date": d, **info})
-                prog.progress((idx + 1) / len(fetch_dates))
-                time.sleep(0.08)
-            prog.empty()
+                if not was_cached:
+                    fetched_now += 1
+                    if prog is not None and uncached_cnt > 0:
+                        prog.progress(min(fetched_now / uncached_cnt, 1.0))
+                    time.sleep(0.14)
+            if prog is not None:
+                prog.empty()
             if m_records:
                 df = pd.merge(df, pd.DataFrame(m_records), on="Date", how="left")
 
-    # --- 按需載入期交所十大未沖 ---
-    if need_taifex and not is_stock:
+    # --- 按需載入期交所十大交易人未沖銷 ---
+    if need_taifex:
         with st.spinner("向期交所載入十大交易人未沖銷部位..."):
-            df_t = fetch_taifex_top10(days_back=260, contract_mode=taifex_contract)
+            df_t = fetch_taifex_top10(days_back=380, contract_mode=taifex_contract)
             if not df_t.empty:
                 df = pd.merge(df, df_t, on="Date", how="left")
 
-    # --- 計算全部蘭弦指標 ---
-    df_calc, wave_segments, meta = compute_lanxian_indicators(df)
-    df_view = df_calc.tail(display_bars).reset_index(drop=True)
-    visible_dates = set(df_view["DateStr"].values)
+    # --- 計算蘭弦指標並渲染 XQ ECharts 圖表 ---
+    df_calc, wave_segments = compute_lanxian_indicators(df)
+    view_start = max(0, len(df_calc) - display_bars)
 
-    # --- 頂部即時狀態列 ---
-    last = df_view.iloc[-1]
-    prev = df_view.iloc[-2] if len(df_view) >= 2 else last
-    chg = last["Close"] - prev["Close"]
-    chg_pct = (chg / prev["Close"] * 100.0) if prev["Close"] else 0.0
-
-    ju_txt = f"{meta['last_ju_val']:,.0f} ({meta['last_ju_date']})" if pd.notna(meta["last_ju_val"]) else "N/A"
-    jd_txt = f"{meta['last_jd_val']:,.0f} ({meta['last_jd_date']})" if pd.notna(meta["last_jd_val"]) else "N/A"
-    amt_b = last["Amount"] / 1e8 if pd.notna(last["Amount"]) else np.nan
-
-    k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric(f"{title_name} ({last['DateStr']})", f"{last['Close']:,.2f}", f"{chg:+,.2f} ({chg_pct:+.2f}%)")
-    k2.metric("當月均價", f"{last['MonthlyAvg']:,.0f}" if pd.notna(last["MonthlyAvg"]) else "N/A")
-    k3.metric("起跳區域", ju_txt)
-    k4.metric("起墜區域", jd_txt)
-    k5.metric("恐慌下軌", f"{last['PanicDown']:,.0f}" if pd.notna(last["PanicDown"]) else "N/A")
-    k6.metric("成交金額(億)", f"{amt_b:,.2f}" if pd.notna(amt_b) else "N/A")
-
-    # --- 動態配置子圖高度 ---
-    n_subs = len(active_sub_list)
-    total_rows = 1 + n_subs
-    if n_subs == 0:
-        row_heights, fig_height = [1.0], 600
-    elif n_subs == 1:
-        row_heights, fig_height = [0.74, 0.26], 720
-    elif n_subs == 2:
-        row_heights, fig_height = [0.62, 0.19, 0.19], 840
-    else:
-        row_heights, fig_height = [0.52, 0.16, 0.16, 0.16], 950
-
-    subplot_titles = [f"{title_name} 日線（{main_mode}）"] + [f"附圖：{m}" for m in active_sub_list]
-
-    fig = make_subplots(
-        rows=total_rows,
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.025,
-        row_heights=row_heights,
-        subplot_titles=subplot_titles,
+    render_lanxian_echarts(
+        title_name=title_name,
+        tag_label=tag_label,
+        is_stock=is_stock,
+        df_calc=df_calc,
+        view_start=view_start,
+        wave_segments=wave_segments,
+        active_main=active_main,
+        active_subs=active_subs,
     )
 
-    x_vals = df_view["DateStr"].values
-
-    # --- 主圖繪製 ---
-    if main_mode == "主圖指標":
-        if show_settle:
-            for dt_s in df_view.loc[df_view["IsSettlement"], "DateStr"]:
-                fig.add_vrect(
-                    x0=dt_s,
-                    x1=dt_s,
-                    line_width=1.5,
-                    line_color="rgba(255, 255, 255, 0.75)",
-                    fillcolor="rgba(255, 255, 255, 0.12)",
-                    row=1,
-                    col=1,
-                )
-
-        if show_ju:
-            add_zone_overlay(
-                fig,
-                x_vals,
-                df_view["JU_Low"].values,
-                df_view["JU_High"].values,
-                fillcolor="rgba(180, 180, 180, 0.18)",
-                marker_symbol="triangle-up-open",
-                marker_color="#aaaaaa",
-                name="起跳區域",
-                row=1,
-            )
-
-        if show_jd:
-            add_zone_overlay(
-                fig,
-                x_vals,
-                df_view["JD_Low"].values,
-                df_view["JD_High"].values,
-                fillcolor="rgba(180, 180, 180, 0.18)",
-                marker_symbol="triangle-down-open",
-                marker_color="#aaaaaa",
-                name="起墜區域",
-                row=1,
-            )
-
-    fig.add_trace(
-        go.Candlestick(
-            x=x_vals,
-            open=df_view["Open"],
-            high=df_view["High"],
-            low=df_view["Low"],
-            close=df_view["Close"],
-            increasing_line_color="#ff3b30",
-            increasing_fillcolor="#ff3b30",
-            decreasing_line_color="#00c853",
-            decreasing_fillcolor="#00c853",
-            name="K線",
-        ),
-        row=1,
-        col=1,
-    )
-
-    if main_mode == "主圖指標":
-        if show_deduct:
-            fig.add_trace(
-                go.Scatter(
-                    x=x_vals,
-                    y=df_view["DeductLine"],
-                    mode="lines",
-                    line=dict(color="#ffffff", width=1.4, dash="dot"),
-                    name="扣底白線",
-                ),
-                row=1,
-                col=1,
-            )
-
-        if show_mavg:
-            fig.add_trace(
-                go.Scatter(
-                    x=x_vals,
-                    y=df_view["MonthlyAvg"],
-                    mode="lines",
-                    line=dict(color="#ffeb3b", width=1.5, dash="dot"),
-                    name="當月均價",
-                ),
-                row=1,
-                col=1,
-            )
-
-        if show_ma55_up:
-            fig.add_trace(
-                go.Scatter(
-                    x=x_vals,
-                    y=df_view["MA55_Up"],
-                    mode="lines",
-                    line=dict(color="#ff00ff", width=2.0),
-                    name="上升季線",
-                ),
-                row=1,
-                col=1,
-            )
-
-        if show_ma55_down:
-            fig.add_trace(
-                go.Scatter(
-                    x=x_vals,
-                    y=df_view["MA55_Down"],
-                    mode="lines",
-                    line=dict(color="#00e5ff", width=2.0),
-                    name="下降季線",
-                ),
-                row=1,
-                col=1,
-            )
-
-        if show_panic:
-            fig.add_trace(
-                go.Scatter(
-                    x=x_vals,
-                    y=df_view["PanicDown"],
-                    mode="lines",
-                    line=dict(color="#888888", width=1.5, dash="dot"),
-                    name="恐慌下軌",
-                ),
-                row=1,
-                col=1,
-            )
-
-        if show_center_mid:
-            fig.add_trace(
-                go.Scatter(
-                    x=x_vals,
-                    y=df_view["CenterMid"],
-                    mode="lines",
-                    line=dict(color="#ba68c8", width=1.2),
-                    name="中心軸線",
-                ),
-                row=1,
-                col=1,
-            )
-
-        if show_center_up:
-            fig.add_trace(
-                go.Scatter(
-                    x=x_vals,
-                    y=df_view["CenterUp"],
-                    mode="lines",
-                    line=dict(color="#ef9a9a", width=1.2, dash="dash"),
-                    name="中心上軌",
-                ),
-                row=1,
-                col=1,
-            )
-
-        if show_wave and wave_segments:
-            wx, wy = [], []
-            for seg in wave_segments:
-                if seg["x0"] in visible_dates and seg["x1"] in visible_dates:
-                    wx.extend([seg["x0"], seg["x1"], None])
-                    wy.extend([seg["y0"], seg["y1"], None])
-            if wx:
-                fig.add_trace(
-                    go.Scatter(
-                        x=wx,
-                        y=wy,
-                        mode="lines",
-                        line=dict(color="#ffffff", width=1.4, dash="dot"),
-                        name="波浪虛線",
-                    ),
-                    row=1,
-                    col=1,
-                )
-
-        if show_ambush and df_view["Ambush"].notna().any():
-            fig.add_trace(
-                go.Scatter(
-                    x=x_vals,
-                    y=df_view["Ambush"],
-                    mode="markers",
-                    marker=dict(symbol="triangle-up", size=12, color="#ffee58", line=dict(color="#000000", width=1)),
-                    name="殺出蟄伏",
-                ),
-                row=1,
-                col=1,
-            )
-
-    # --- 依序繪製啟用的附圖 ---
-    for idx, sub_mode in enumerate(active_sub_list, start=2):
-        add_subplot_indicator(fig, df_view, sub_mode, row_idx=idx, is_stock=is_stock)
-
-    # --- 整體黑色看盤風格 ---
-    fig.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#000000",
-        plot_bgcolor="#000000",
-        height=fig_height,
-        margin=dict(l=10, r=60, t=40, b=20),
-        xaxis_rangeslider_visible=False,
-        hovermode="x unified",
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=dict(size=11)),
-        barmode="overlay",
-    )
-
-    fig.update_xaxes(type="category", showgrid=True, gridcolor="#1c1c1c", nticks=12)
-    fig.update_yaxes(side="right", showgrid=True, gridcolor="#1c1c1c")
-
-    st.plotly_chart(fig, use_container_width=True)
+    # --- 下方明細表（與 app.py 風格一致）---
+    with st.expander("查看日線行情與蘭弦指標明細表（由新到舊）"):
+        df_tbl = df_calc.iloc[view_start:].copy()
+        show_cols = {
+            "DateStr": "日期",
+            "Open": "開",
+            "High": "高",
+            "Low": "低",
+            "Close": "收",
+            "Amount": "成交金額(億)",
+            "MonthlyAvg": "當月均價",
+            "MA55": "季線55",
+            "PanicDown": "恐慌下軌",
+            "Call_5W": "威廉五五",
+        }
+        out = df_tbl[list(show_cols.keys())].rename(columns=show_cols)
+        out["成交金額(億)"] = (out["成交金額(億)"] / 1e8).round(2)
+        for col in ("開", "高", "低", "收", "當月均價", "季線55", "恐慌下軌", "威廉五五"):
+            out[col] = out[col].round(2)
+        st.dataframe(out.iloc[::-1], use_container_width=True, hide_index=True)
 
 
-# 保留別名，方便與 app1~app3 的 render_page() 命名習慣相容
 render_page = render_app4
 
 if __name__ == "__main__":
-    st.set_page_config(page_title="蘭弦大盤 - app4", layout="wide")
+    st.set_page_config(page_title="蘭弦大盤 - app4", layout="wide", initial_sidebar_state="expanded")
+    if common is not None:
+        common.apply_dark_theme()
     render_app4()
