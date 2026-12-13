@@ -29,7 +29,7 @@ def safe_float(val) -> float:
     if val is None:
         return np.nan
     s = str(val).strip().replace(",", "").replace("%", "").replace("--", "").replace("X", "")
-    if s in ("", "-", "nan", "None"):
+    if s in ("", "-", "---", "nan", "None", "N/A"):
         return np.nan
     try:
         return float(s)
@@ -38,7 +38,7 @@ def safe_float(val) -> float:
 
 
 def roc_to_dt(date_str: str):
-    """將 115/12/11 或 2026/12/11 轉為 pd.Timestamp"""
+    """將 115/12/11、2026/12/11 或 2026-12-11 轉為 pd.Timestamp"""
     s = str(date_str).strip().replace("-", "/")
     m = re.match(r"^(\d{2,4})/(\d{1,2})/(\d{1,2})$", s)
     if not m:
@@ -66,19 +66,23 @@ def get_month_starts(months_back: int = 12) -> list[datetime]:
 
 
 # ==============================================================================
-# 一、富邦 eBrokerDJ（個股 K 線、個股資券、櫃買 OHLC 補齊）
+# 一、富邦 eBrokerDJ（個股日線、個股資券、大盤 OHLC 補齊）
 # ==============================================================================
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_fubon_kline(code: str, adjusted: bool = False, count: int = 320) -> pd.DataFrame:
     """
-    富邦日 K 線：
-    - 個股如 '2330'；大盤加權 'EB09999'，櫃買指數 'EB18888'
+    從富邦 eBrokerDJ 抓取日 K 線：
+    - 個股代號如 '2330'；大盤加權為 'EB09999'，櫃買指數為 'EB18888'
     - b='A' 還原日線；b='D' 未還原日線
     """
     b_param = "A" if adjusted else "D"
     url = f"https://fubon-ebrokerdj.fbs.com.tw/Z/ZC/ZCW/CZKC1.djbcd?a={code}&b={b_param}&c={count}"
-    r = requests.get(url, headers=HEADERS, timeout=15, verify=False)
-    r.raise_for_status()
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=15, verify=False)
+        r.raise_for_status()
+    except Exception:
+        return pd.DataFrame()
+
     parts = r.text.strip().split(" ")
     if len(parts) < 6:
         return pd.DataFrame()
@@ -98,25 +102,33 @@ def fetch_fubon_kline(code: str, adjusted: bool = False, count: int = 320) -> pd
             safe_float(closes[i]),
             safe_float(vols[i]),
         )
+        # 富邦個股成交量單位為張；成交金額以 收盤價 * 張數 * 1000 估算（元）
         amt = c * v * 1000.0 if (not np.isnan(c) and not np.isnan(v)) else np.nan
         rows.append(
             {"Date": dt, "Open": o, "High": h, "Low": l, "Close": c, "Volume": v, "Amount": amt}
         )
+    if not rows:
+        return pd.DataFrame()
     return pd.DataFrame(rows).drop_duplicates("Date").sort_values("Date").reset_index(drop=True)
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_fubon_stock_margin(stock_id: str, days_back: int = 360) -> pd.DataFrame:
-    """富邦個股歷史融資餘額（張）與融券餘額（張）"""
+    """從富邦 eBrokerDJ 抓取個股歷史融資餘額（張）與融券餘額（張）"""
     end_dt = datetime.now()
     start_dt = end_dt - timedelta(days=days_back)
     c_str = f"{start_dt.year}-{start_dt.month}-{start_dt.day}"
     d_str = f"{end_dt.year}-{end_dt.month}-{end_dt.day}"
     url = f"https://fubon-ebrokerdj.fbs.com.tw/z/zc/zcn/zcn.djhtm?a={stock_id}&c={c_str}&d={d_str}"
-    r = requests.get(url, headers=HEADERS, timeout=15, verify=False)
-    r.encoding = "big5"
-    soup = BeautifulSoup(r.text, "lxml")
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=15, verify=False)
+        r.encoding = "cp950"
+        if not r.ok:
+            return pd.DataFrame(columns=["Date", "MarginShares", "ShortShares"])
+    except Exception:
+        return pd.DataFrame(columns=["Date", "MarginShares", "ShortShares"])
 
+    soup = BeautifulSoup(r.text, "html.parser")
     rows = []
     for tr in soup.find_all("tr"):
         tds = [td.get_text(strip=True) for td in tr.find_all("td")]
@@ -141,6 +153,7 @@ def fetch_fubon_stock_margin(stock_id: str, days_back: int = 360) -> pd.DataFram
 # ==============================================================================
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_twse_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
+    """證交所官方：MI_5MINS_HIST（加權日 OHLC）＋ FMTQIK（每日成交金額與量）"""
     ohlc_rows, amt_rows = [], []
     for dt_m in get_month_starts(months_back):
         ymd = dt_m.strftime("%Y%m%d")
@@ -177,13 +190,25 @@ def fetch_twse_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
 
     df_ohlc = pd.DataFrame(ohlc_rows).drop_duplicates("Date") if ohlc_rows else pd.DataFrame()
     df_amt = pd.DataFrame(amt_rows).drop_duplicates("Date") if amt_rows else pd.DataFrame()
+
+    # 若證交所 OHLC 暫時限流，自動以富邦加權日線補齊 OHLC
+    if df_ohlc.empty:
+        fb_tse = fetch_fubon_kline("EB09999", adjusted=False, count=months_back * 25)
+        if not fb_tse.empty:
+            df_ohlc = fb_tse[["Date", "Open", "High", "Low", "Close"]]
+
     if df_ohlc.empty:
         return pd.DataFrame()
+    if df_amt.empty:
+        df_ohlc["Volume"] = np.nan
+        df_ohlc["Amount"] = np.nan
+        return df_ohlc.sort_values("Date").reset_index(drop=True)
     return pd.merge(df_ohlc, df_amt, on="Date", how="left").sort_values("Date").reset_index(drop=True)
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_tpex_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
+    """櫃買中心官方：tradingIndex（成交金額與收盤），OHLC 合併富邦櫃買日線（EB18888）"""
     amt_rows = []
     for dt_m in get_month_starts(months_back):
         d_str = dt_m.strftime("%Y/%m/%d")
@@ -227,6 +252,7 @@ def fetch_tpex_index_and_turnover(months_back: int = 12) -> pd.DataFrame:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_twse_margin_day(ymd: str) -> dict:
+    """證交所官方：MI_MARGN 單日信用交易統計"""
     url = f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?date={ymd}&selectType=MS&response=json"
     try:
         j = requests.get(url, headers=HEADERS, timeout=10, verify=False).json()
@@ -241,7 +267,7 @@ def fetch_twse_margin_day(ymd: str) -> dict:
         for row in tbl.get("data", []):
             label = str(row[0])
             if "融資金額" in label:
-                margin_amt = safe_float(row[today_idx]) * 1000.0
+                margin_amt = safe_float(row[today_idx]) * 1000.0  # 仟元 -> 元
             elif "融券" in label and "交易單位" in label:
                 short_shares = safe_float(row[today_idx])
         return {"MarginAmount": margin_amt, "ShortShares": short_shares}
@@ -251,6 +277,7 @@ def fetch_twse_margin_day(ymd: str) -> dict:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_tpex_margin_day(ymd_slash: str) -> dict:
+    """櫃買中心官方：margin/balance 單日上櫃信用交易統計"""
     url = f"https://www.tpex.org.tw/www/zh-tw/margin/balance?date={ymd_slash}&response=json"
     try:
         j = requests.get(url, headers=HEADERS, timeout=10, verify=False).json()
@@ -277,6 +304,7 @@ def fetch_tpex_margin_day(ymd_slash: str) -> dict:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_taifex_top10(days_back: int = 260, contract_mode: str = "所有契約") -> pd.DataFrame:
+    """期交所官方：largeTraderFutDown（臺股期貨 TX 前十大交易人未沖銷買賣口數）"""
     url = "https://www.taifex.com.tw/cht/3/largeTraderFutDown"
     end_dt = datetime.now()
     start_dt = end_dt - timedelta(days=days_back)
@@ -292,7 +320,7 @@ def fetch_taifex_top10(days_back: int = 260, contract_mode: str = "所有契約"
         try:
             r = requests.post(url, data=payload, headers=HEADERS, timeout=15, verify=False)
             if r.status_code == 200 and len(r.content) > 200:
-                text = r.content.decode("big5", errors="ignore")
+                text = r.content.decode("cp950", errors="ignore")
                 if "日期" in text and "契約" in text:
                     all_dfs.append(pd.read_csv(io.StringIO(text)))
         except Exception:
@@ -366,7 +394,7 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
     V_series = df["Amount"].fillna(df["Volume"]) if "Amount" in df.columns else df["Volume"]
     V = V_series.values.astype(float)
 
-    # 1. 當月均價 & 結算日 KN
+    # 1. 當月均價 & 結算日 KN（每月第 3 個週三歸零）
     value1 = (O + H + L + C) / 4.0
     kn_arr = np.zeros(n, dtype=int)
     monthly_avg = np.full(n, np.nan)
@@ -399,13 +427,13 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
     df["MA55_Up"] = np.where(ma55 > ma55.shift(1), ma55, np.nan)
     df["MA55_Down"] = np.where(ma55 <= ma55.shift(1), ma55, np.nan)
 
-    # 4. 中心三軌（中心下軌即截圖之「恐慌下軌」）
+    # 4. 中心三軌（中心下軌即「恐慌下軌」）
     hh89 = pd.Series(H).rolling(89).max()
     ll89 = pd.Series(L).rolling(89).min()
     value2 = ((hh89 + ll89) / 2.0).rolling(13).mean()
     df["CenterMid"] = value2 * 1.00
     df["CenterUp"] = value2 * 1.13
-    df["PanicDown"] = value2 * 0.92  # 恐慌下軌 / 中心下軌
+    df["PanicDown"] = value2 * 0.92
 
     # 5. 起跳區域 (Condition41) / 起墜區域 (Condition42)
     ju_low = np.full(n, np.nan)
@@ -416,8 +444,6 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
     ju_count = 0
     jd_count = 0
     val16 = val17 = val18 = val19 = np.nan
-    ju_trig_date = ""
-    jd_trig_date = ""
 
     for i in range(1, n):
         cond41 = (L[i] > H[i - 1]) and ((C[i] >= (H[i] + L[i]) / 2.0) or (C[i] >= O[i])) and (H[i] >= H[i - 1])
@@ -429,9 +455,8 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
             if ju_count == 1:
                 val16 = max(O[i - 1], C[i - 1])
                 val17 = L[i]
-                ju_trig_date = df["Date"].iloc[i].strftime("%m/%d")
                 meta["last_ju_val"] = val16
-                meta["last_ju_date"] = ju_trig_date
+                meta["last_ju_date"] = df["Date"].iloc[i].strftime("%m/%d")
 
         if cond42:
             ju_count = 0
@@ -439,9 +464,8 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
             if jd_count == 1:
                 val18 = min(O[i - 1], C[i - 1])
                 val19 = O[i]
-                jd_trig_date = df["Date"].iloc[i].strftime("%m/%d")
                 meta["last_jd_val"] = val18
-                meta["last_jd_date"] = jd_trig_date
+                meta["last_jd_date"] = df["Date"].iloc[i].strftime("%m/%d")
 
         if ju_count > 0 and i >= 2:
             if (C[i] < val16) and (C[i - 1] < val16) and (C[i - 2] < val16):
@@ -470,7 +494,7 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
     cond43_trigger = cond43 & (~cond43.shift(1).fillna(False))
     df["Ambush"] = np.where(cond43_trigger, s_l.rolling(2).min(), np.nan)
 
-    # 7. 波浪虛線
+    # 7. 波浪虛線（5 根高低轉折狀態機）
     wave_segments = []
     H1 = H2 = H3 = L1 = L2 = L3 = 0.0
     H1Date = H2Date = H3Date = L1Date = L2Date = L3Date = 0
@@ -505,7 +529,7 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
                     )
                 value71 = 2
 
-    # 8. 附圖指標
+    # 8. 附圖指標：成交金額 55MA、威廉五五、乖離熱度、資券與十大未沖
     df["Amount_MA55"] = df["Amount"].rolling(55).mean()
 
     hh55 = pd.Series(H).rolling(55).max()
@@ -543,7 +567,7 @@ def compute_lanxian_indicators(df: pd.DataFrame) -> tuple[pd.DataFrame, list[dic
 # 四、Plotly 繪圖模組
 # ==============================================================================
 def add_zone_overlay(fig, x_vals, y_low, y_high, fillcolor, marker_symbol, marker_color, name, row=1):
-    """繪製起跳／起墜區域：半透明色帶＋截圖風格小三角標記"""
+    """繪製起跳／起墜區域：半透明色帶＋三角標記"""
     valid = (~np.isnan(y_low)) & (~np.isnan(y_high))
     i, n = 0, len(x_vals)
     first_legend = True
@@ -751,7 +775,7 @@ def render_app4():
     st.title("📈 蘭弦大盤（app4）")
     st.caption("大盤串接 證交所／櫃買中心／期交所 官方公開介面；個股串接 富邦 eBrokerDJ 歷史日線與資券。")
 
-    # --- 第一排：標的與天數設定 ---
+    # --- 第一排：標的與顯示天數 ---
     c1, c2, c3, c4 = st.columns([1.4, 1.3, 1.1, 1.0])
     with c1:
         target_mode = st.radio("標的類型", ["加權指數 (TSE)", "櫃買指數 (OTC)", "個股 (富邦)"], horizontal=True)
@@ -772,17 +796,21 @@ def render_app4():
             st.cache_data.clear()
             st.rerun()
 
-    # --- 第二排：主圖自由切換 ＋ 附圖 1~3 自由切換（完全對齊截圖操作邏輯）---
+    # --- 第二排：主圖自由切換 ＋ 附圖 1~3 自由切換 ---
     st.markdown("---")
     mc1, mc2, sc1, sc2, sc3 = st.columns([1.1, 1.1, 1.0, 1.0, 1.0])
 
     with mc1:
         main_mode = st.selectbox("主圖模式", ["主圖指標", "純K線（隱藏全部疊加）"], index=0)
 
-    # 類似 XQ 截圖的下拉勾選清單（每一條指標獨立開關）
     with mc2:
         st.write("")
-        with st.popover("☑️ 主圖指標切換", use_container_width=True):
+        panel_ctx = (
+            st.popover("☑️ 主圖指標切換", use_container_width=True)
+            if hasattr(st, "popover")
+            else st.expander("☑️ 主圖指標切換", expanded=False)
+        )
+        with panel_ctx:
             st.caption("自由勾選主圖要顯示的指標")
             show_settle = st.checkbox("結算白框", value=False)
             show_mavg = st.checkbox("當月均價", value=True)
@@ -870,7 +898,7 @@ def render_app4():
     df_view = df_calc.tail(display_bars).reset_index(drop=True)
     visible_dates = set(df_view["DateStr"].values)
 
-    # --- 頂部即時狀態列（仿 XQ 頂端指標數值列）---
+    # --- 頂部即時狀態列 ---
     last = df_view.iloc[-1]
     prev = df_view.iloc[-2] if len(df_view) >= 2 else last
     chg = last["Close"] - prev["Close"]
@@ -888,21 +916,17 @@ def render_app4():
     k5.metric("恐慌下軌", f"{last['PanicDown']:,.0f}" if pd.notna(last["PanicDown"]) else "N/A")
     k6.metric("成交金額(億)", f"{amt_b:,.2f}" if pd.notna(amt_b) else "N/A")
 
-    # --- 動態配置子圖列數（依啟用附圖數自動分配高度）---
+    # --- 動態配置子圖高度 ---
     n_subs = len(active_sub_list)
     total_rows = 1 + n_subs
     if n_subs == 0:
-        row_heights = [1.0]
-        fig_height = 600
+        row_heights, fig_height = [1.0], 600
     elif n_subs == 1:
-        row_heights = [0.74, 0.26]
-        fig_height = 720
+        row_heights, fig_height = [0.74, 0.26], 720
     elif n_subs == 2:
-        row_heights = [0.62, 0.19, 0.19]
-        fig_height = 840
+        row_heights, fig_height = [0.62, 0.19, 0.19], 840
     else:
-        row_heights = [0.52, 0.16, 0.16, 0.16]
-        fig_height = 950
+        row_heights, fig_height = [0.52, 0.16, 0.16, 0.16], 950
 
     subplot_titles = [f"{title_name} 日線（{main_mode}）"] + [f"附圖：{m}" for m in active_sub_list]
 
@@ -957,7 +981,6 @@ def render_app4():
                 row=1,
             )
 
-    # K 線主體
     fig.add_trace(
         go.Candlestick(
             x=x_vals,
@@ -1121,6 +1144,9 @@ def render_app4():
 
     st.plotly_chart(fig, use_container_width=True)
 
+
+# 保留別名，方便與 app1~app3 的 render_page() 命名習慣相容
+render_page = render_app4
 
 if __name__ == "__main__":
     st.set_page_config(page_title="蘭弦大盤 - app4", layout="wide")
