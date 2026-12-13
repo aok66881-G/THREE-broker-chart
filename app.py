@@ -16,9 +16,8 @@ st.set_page_config(page_title="台股外資分點籌碼看盤 & 選股", layout=
 
 import app1
 import app2
-import app1
-import app2
 import app3
+import app4
 import common
 
 common.apply_dark_theme()
@@ -38,7 +37,7 @@ SMA_CONFIG = [(5, "#FF8A65"), (10, "#4FC3F7"), (20, "#66BB6A"), (60, "#FFD54F"),
 
 
 def clean_broker_name(raw_name: str) -> str:
-    s = str(raw_name).strip().replace(" ", "").replace(" ", "")
+    s = str(raw_name).strip().replace(" ", "").replace("\u3000", "")
     m = re.match(r"^(.+?)(?:綜合)?證券(?:股份)?有限公司(.+?)(?:分公司)?$", s)
     if m:
         return f"{m.group(1).strip()}-{m.group(2).strip()}" if m.group(2).strip() else m.group(1).strip()
@@ -604,7 +603,7 @@ with st.sidebar:
     st.markdown("### 功能分頁")
     page_mode = st.radio(
         "選擇功能",
-        ["分點籌碼看盤", "連買連賣選股", "依照日期籌碼", "三大法人統計"],
+        ["分點籌碼看盤", "連買連賣選股", "依照日期籌碼", "三大法人統計", "蘭弦大盤"],
         key="page_mode",
         label_visibility="collapsed",
     )
@@ -616,5 +615,7 @@ elif page_mode == "連買連賣選股":
     app1.render_page()
 elif page_mode == "依照日期籌碼":
     app2.render_page()
-else:
+elif page_mode == "三大法人統計":
     app3.render_page()
+else:
+    app4.render_app4()
