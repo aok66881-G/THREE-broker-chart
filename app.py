@@ -604,7 +604,7 @@ with st.sidebar:
     st.markdown("### 功能分頁")
     page_mode = st.radio(
         "選擇功能",
-        ["分點籌碼看盤", "連買連賣選股", "依照日期籌碼", "三大法人統計", "蘭弦大盤"],
+        ["分點籌碼看盤", "連買連賣選股", "依照日期籌碼", "三大法人統計", "蘭弦大盤", "第四副圖三週期選股"],
         key="page_mode",
         label_visibility="collapsed",
     )
@@ -618,5 +618,7 @@ elif page_mode == "依照日期籌碼":
     app2.render_page()
 elif page_mode == "三大法人統計":
     app3.render_page()
-else:
+elif page_mode == "蘭弦大盤":
     app4.render_app4()
+else:
+    app5.render_page(load_full_broker_directory)
