@@ -18,6 +18,7 @@ import app1
 import app2
 import app3
 import app4
+import app5
 import common
 
 common.apply_dark_theme()
