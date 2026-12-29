@@ -20,6 +20,7 @@ import app3
 import app4
 import app5
 import app6
+import app7
 import common
 
 common.apply_dark_theme()
@@ -51,9 +52,30 @@ FALLBACK_FIRMS = [
     ("5380", "第一金"), ("7790", "國票"), ("1020", "合庫"),
 ]
 
-FREQ_OPTIONS = {"還原日線": ("D", "還原日線圖"), "還原週線": ("W", "還原週線圖"), "還原月線": ("M", "還原月線圖")}
+FREQ_OPTIONS = {
+    "還原日線": ("D", "還原日線圖"),
+    "還原週線": ("W", "還原週線圖"),
+    "還原月線": ("M", "還原月線圖"),
+}
 RANGE_PRESETS = ["近 3 個月", "近 6 個月", "近 1 年", "近 2 年", "近 3 年", "近 5 年", "自訂日期"]
-SMA_CONFIG = [(5, "#FF8A65"), (10, "#4FC3F7"), (20, "#66BB6A"), (60, "#FFD54F"), (120, "#FFA726"), (240, "#E040FB")]
+SMA_CONFIG = [
+    (5, "#FF8A65"),
+    (10, "#4FC3F7"),
+    (20, "#66BB6A"),
+    (60, "#FFD54F"),
+    (120, "#FFA726"),
+    (240, "#E040FB"),
+]
+PAGE_OPTIONS = [
+    "分點籌碼看盤",
+    "連買連賣選股",
+    "依照日期籌碼",
+    "三大法人統計",
+    "蘭弦大盤",
+    "第四副圖三週期選股",
+    "週集保大戶看盤",
+    "週集保大戶選股",
+]
 
 
 def clean_broker_name(raw_name: str) -> str:
@@ -96,7 +118,9 @@ def resolve_stock_input(query: str, directory: dict[str, dict]) -> tuple[str, st
     for code, info in directory.items():
         name = info.get("name", "").strip()
         if name and (q_up in name.upper() or q_up in code.upper()):
-            matches.append((0 if (name.upper().startswith(q_up) or code.upper().startswith(q_up)) else 1, len(name), code, name))
+            matches.append(
+                (0 if (name.upper().startswith(q_up) or code.upper().startswith(q_up)) else 1, len(name), code, name)
+            )
     matches.sort()
     cands = [(c, n) for _, _, c, n in matches[:30]]
     return (cands[0][0], cands[0][1], cands) if cands else ("", "", [])
@@ -121,7 +145,9 @@ def _fetch_fubon_native_brokers() -> tuple[list[dict], list[dict]]:
                     b_raw, b_name = item.split(",", 1)
                     b_disp, b_name = common.decode_fubon_code(b_raw.strip()).upper(), clean_broker_name(b_name)
                     if re.fullmatch(r"[0-9A-Z]{4}", b_disp) and re.search(r"[\u4e00-\u9fff]", b_name):
-                        branches.append({"firm_code": h_disp, "display_code": b_disp, "param_code": b_raw.strip(), "name": b_name})
+                        branches.append(
+                            {"firm_code": h_disp, "display_code": b_disp, "param_code": b_raw.strip(), "name": b_name}
+                        )
     except Exception:
         pass
     return firms, branches
@@ -178,7 +204,11 @@ def load_full_broker_directory() -> tuple[list[dict], dict[str, list[dict]]]:
             else:
                 pfx = bname.split("-")[0].replace("臺", "台").strip()
                 tf = firm_name_to_code.get(pfx) or next(
-                    (fc for fn, fc in firm_name_to_code.items() if len(fn) >= 2 and (pfx.startswith(fn) or fn.startswith(pfx))),
+                    (
+                        fc
+                        for fn, fc in firm_name_to_code.items()
+                        if len(fn) >= 2 and (pfx.startswith(fn) or fn.startswith(pfx))
+                    ),
                     None,
                 )
         if not tf or tf not in branches_by_firm:
@@ -439,7 +469,13 @@ def align_broker_to_price(price_df: pd.DataFrame, bdf: pd.DataFrame, freq: str) 
     return merged
 
 
-def render_xq_chart(stock_id: str, stock_name: str, freq_label: str, price_df: pd.DataFrame, brokers_payload: list[dict]) -> None:
+def render_xq_chart(
+    stock_id: str,
+    stock_name: str,
+    freq_label: str,
+    price_df: pd.DataFrame,
+    brokers_payload: list[dict],
+) -> None:
     records = [
         {
             "date": r["date_str"],
@@ -468,51 +504,71 @@ def render_xq_chart(stock_id: str, stock_name: str, freq_label: str, price_df: p
             "brokers": brokers_payload,
         },
         ensure_ascii=False,
-    )
+    ).replace("</", "<\\/")
 
     html_code = f"""<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"/>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
 <style>
   * {{ box-sizing:border-box; margin:0; padding:0; }}
   body {{ background:#000; color:#E8EAED; font-family:"Microsoft JhengHei",Consolas,monospace; overflow:hidden; user-select:none; }}
-  .wrapper {{ width:100%; height:1042px; display:flex; flex-direction:column; background:#000; border:1px solid #3A3D45; }}
-  .top-header {{ height:34px; background:#08090C; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; justify-content:space-between; font-size:14px; white-space:nowrap; overflow:hidden; }}
-  .top-left {{ display:flex; align-items:center; gap:10px; }}
+  .wrapper {{ width:100%; height:1042px; display:flex; flex-direction:column; background:#000; border:1px solid #3A3D45; outline:none; }}
+  .top-header {{ height:34px; flex-shrink:0; background:#08090C; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; justify-content:space-between; font-size:14px; white-space:nowrap; overflow:hidden; }}
+  .top-left {{ display:flex; align-items:center; gap:10px; overflow:hidden; }}
+  .top-right {{ display:flex; align-items:center; gap:6px; flex-shrink:0; }}
   .stock-title {{ color:#FFD54F; font-weight:700; font-size:15px; }}
   .tag-mode {{ color:#82B1FF; background:#132036; border:1px solid #2B4570; padding:1px 6px; border-radius:3px; font-size:12px; font-weight:700; }}
   .date-txt {{ color:#FFF; font-weight:700; }} .kv-lbl {{ color:#C5CAE9; margin-right:2px; }}
   .val-up {{ color:#FF4444; font-weight:700; }} .val-dn {{ color:#00E676; font-weight:700; }} .val-eq {{ color:#FFF; font-weight:700; }}
   .btn-toggle {{ background:#1E2430; color:#FFF; border:1px solid #5C667A; border-radius:3px; padding:3px 9px; font-size:12px; cursor:pointer; }}
-  .sma-bar {{ height:25px; background:#000; border-bottom:1px solid #2B1A1A; padding:0 10px; display:flex; align-items:center; gap:14px; font-size:13px; font-weight:700; white-space:nowrap; overflow:hidden; }}
-  .chart-area {{ position:relative; width:100%; height:980px; background:#000; }}
-  #main-chart {{ width:100%; height:100%; }}
-  .broker-strip {{ position:absolute; left:0; right:68px; height:24px; background:rgba(12,13,18,0.94); border-top:1px solid #7A2929; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; gap:12px; font-size:12.5px; pointer-events:none; z-index:5; white-space:nowrap; overflow:hidden; }}
-  .broker-strip.sum-strip {{ border-top:1px solid #D4A017; background:rgba(24,19,8,0.95); }}
+  .btn-toggle.active-lock {{ border-color:#00E5FF; color:#00E5FF; background:#0A2229; }}
+  .sma-bar {{ height:25px; flex-shrink:0; background:#000; border-bottom:1px solid #2B1A1A; padding:0 10px; display:flex; align-items:center; gap:14px; font-size:13px; font-weight:700; white-space:nowrap; overflow:hidden; }}
+  .main-body {{ display:flex; flex-direction:row; width:100%; height:980px; flex-shrink:0; background:#000; }}
+  .chart-area {{ position:relative; flex:1; min-width:0; height:100%; background:#000; }}
+  #main-chart {{ width:100%; height:100%; cursor:crosshair; }}
+  .broker-strip {{ position:absolute; left:0; right:68px; height:24px; background:rgba(12,13,18,0.94); border-top:1px solid #7A2929; border-bottom:1px solid #2A2D35; padding:0 8px; display:flex; align-items:center; gap:10px; font-size:12px; pointer-events:none; z-index:5; white-space:nowrap; overflow:hidden; }}
+  .broker-strip.sum-strip {{ border-top:1px solid #D4A017; border-bottom:1px solid #6E5A1E; background:rgba(24,19,8,0.95); }}
   .b-tag {{ color:#B0BEC5; }} .b-stat {{ color:#D0D4DC; }}
-  .b-name {{ background:#191D26; border:1px solid #4A5162; color:#FFF; padding:1px 8px; font-weight:700; border-radius:2px; }}
+  .b-name {{ background:#191D26; border:1px solid #4A5162; color:#FFF; padding:1px 6px; font-weight:700; border-radius:2px; }}
   .b-name.sum-name {{ background:#2C230B; border:1px solid #D4A017; color:#FFD54F; }}
-  #inquiry-box {{ position:absolute; top:22px; left:56%; width:240px; background:rgba(8,9,12,0.95); border:2px solid #9AA0A6; box-shadow:0 6px 22px rgba(0,0,0,0.85); z-index:20; font-size:12px; }}
-  .inq-header {{ background:linear-gradient(180deg,#CFD6DF,#99A3B0); color:#111; font-weight:700; padding:3px 8px; display:flex; justify-content:space-between; align-items:center; cursor:move; }}
-  .inq-close {{ background:#D32F2F; color:#FFF; border:none; width:18px; height:18px; line-height:16px; font-weight:700; cursor:pointer; border-radius:2px; }}
-  .inq-body {{ padding:4px 8px 6px 8px; }}
-  .inq-row {{ display:flex; justify-content:space-between; align-items:center; padding:1px 0; border-bottom:1px solid #1C1F26; }}
-  .inq-row:last-child {{ border-bottom:none; }}
-  .inq-lbl {{ color:#CFD8DC; }} .inq-val {{ color:#FFF; font-family:Consolas,monospace; font-weight:700; }}
-  .inq-sep {{ height:1px; background:#454A54; margin:3px 0; }}
-  .inq-broker-grp {{ border:1px solid #7A2929; background:rgba(30,12,12,0.35); padding:2px 5px; margin-top:3px; }}
-  .inq-broker-grp.sum-grp {{ border:1px solid #D4A017; background:rgba(45,34,8,0.45); }}
-  .inq-broker-title {{ color:#FFD54F; font-size:11px; font-weight:700; border-bottom:1px solid #3A2222; padding-bottom:1px; margin-bottom:1px; }}
+
+  /* 左側精簡固定查價欄（176px），與右側副圖橫條 1:1 水平切齊一直線 */
+  #inquiry-panel {{ position:relative; width:176px; flex-shrink:0; height:100%; background:#05070A; border-right:2px solid #4A5162; overflow:hidden; font-size:11.5px; }}
+  .inq-blk {{ position:absolute; left:0; right:0; overflow:hidden; }}
+  .inq-top-date {{ height:24px; line-height:23px; background:#101726; border-bottom:1px solid #3B4761; padding:0 5px; text-align:center; font-weight:700; color:#00E5FF; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .inq-sma-hdr {{ height:20px; line-height:18px; background:#0E238A; color:#FFFFFF; font-weight:700; text-align:center; padding:0 4px; font-size:11px; border-top:1px solid #2C48C2; border-bottom:1px solid #1C2E7A; white-space:nowrap; overflow:hidden; }}
+  .inq-sec-bar {{ display:block; height:24px; line-height:22px; background:#0E238A; color:#FFFFFF; font-weight:700; text-align:center; padding:0 4px; font-size:11px; border-top:1px solid #7A2929; border-bottom:1px solid #2A2D35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .inq-sec-bar.gold-bar {{ background:#4A3608; color:#FFD54F; border-top:1px solid #D4A017; border-bottom:1px solid #6E5A1E; }}
+  .inq-blk-body {{ padding-top:4px; }}
+  .inq-row-k {{ display:flex; justify-content:space-between; align-items:center; height:19px; line-height:18px; padding:0 6px; border-bottom:1px solid #161A22; gap:4px; white-space:nowrap; }}
+  .inq-row-sma {{ display:flex; justify-content:space-between; align-items:center; height:18px; line-height:17px; padding:0 6px; border-bottom:1px solid #161A22; gap:4px; white-space:nowrap; }}
+  .inq-row {{ display:flex; justify-content:space-between; align-items:center; height:26px; line-height:24px; padding:0 6px; border-bottom:1px solid #161A22; gap:4px; white-space:nowrap; }}
+  .inq-lbl {{ color:#CFD8DC; flex-shrink:0; }}
+  .inq-val {{ color:#FFF; font-family:Consolas,monospace; font-weight:700; text-align:right; }}
 </style></head><body>
-<div class="wrapper">
-  <div class="top-header"><div class="top-left" id="top-info"></div><button class="btn-toggle" id="toggle-inq-btn">隱藏 查價視窗</button></div>
+<div class="wrapper" id="chart-wrapper" tabindex="0">
+  <div class="top-header">
+    <div class="top-left" id="top-info"></div>
+    <div class="top-right">
+      <button class="btn-toggle active-lock" id="toggle-lock-btn" title="點擊圖表鎖定日期，按 ← / → 鍵可微調">模式：XQ點擊鎖定</button>
+      <button class="btn-toggle" id="toggle-inq-btn">隱藏 查價欄</button>
+    </div>
+  </div>
   <div class="sma-bar" id="sma-bar"></div>
-  <div class="chart-area">
-    <div id="main-chart"></div>
-    <div class="broker-strip" id="strip-0" style="top:304px;"></div>
-    <div class="broker-strip" id="strip-1" style="top:460px;"></div>
-    <div class="broker-strip" id="strip-2" style="top:616px;"></div>
-    <div class="broker-strip sum-strip" id="strip-3" style="top:772px;"></div>
-    <div id="inquiry-box"><div class="inq-header" id="inq-drag-handle"><span>查價</span><button class="inq-close" id="inq-close-btn">×</button></div><div class="inq-body" id="inq-body"></div></div>
+  <div class="main-body">
+    <div id="inquiry-panel">
+      <div class="inq-blk" id="inq-kline" style="top:0; height:304px;"></div>
+      <div class="inq-blk" id="inq-brk-0" style="top:304px; height:156px;"></div>
+      <div class="inq-blk" id="inq-brk-1" style="top:460px; height:156px;"></div>
+      <div class="inq-blk" id="inq-brk-2" style="top:616px; height:156px;"></div>
+      <div class="inq-blk" id="inq-brk-3" style="top:772px; height:208px;"></div>
+    </div>
+    <div class="chart-area">
+      <div id="main-chart"></div>
+      <div class="broker-strip" id="strip-0" style="top:304px;"></div>
+      <div class="broker-strip" id="strip-1" style="top:460px;"></div>
+      <div class="broker-strip" id="strip-2" style="top:616px;"></div>
+      <div class="broker-strip sum-strip" id="strip-3" style="top:772px;"></div>
+    </div>
   </div>
 </div>
 <script>
@@ -522,73 +578,253 @@ const fNum = (v, d=2) => (v===null||v===undefined||Number.isNaN(v)) ? "--" : Num
 const fInt = v => (v===null||v===undefined||Number.isNaN(v)) ? "--" : Math.round(v).toLocaleString("en-US");
 const fSInt = v => (v===null||v===undefined||Number.isNaN(v)) ? "--" : ((Math.round(v)>0?"+":"") + Math.round(v).toLocaleString("en-US"));
 const pCls = (v, r) => (v===null||r===null||r===undefined) ? "val-eq" : (v>r ? "val-up" : (v<r ? "val-dn" : "val-eq"));
-const arr = up => up ? '<span style="color:#FF4444;margin-left:2px;">↑</span>' : '<span style="color:#00E676;margin-left:2px;">↓</span>';
+const arr = up => up ? '<span style="color:#FF4444;margin-left:1px;">↑</span>' : '<span style="color:#00E676;margin-left:1px;">↓</span>';
 const kFmt = v => Math.abs(v)>=1000 ? (v/1000).toFixed(Math.abs(v)>=10000?0:1)+"K" : String(Math.round(v));
 
-function updatePanels(idx) {{
+function updatePanels(idx, cursorPrice = null) {{
   if (idx<0 || idx>=records.length) return;
   const r = records[idx], ref = r.prevClose;
   const cCls = r.change>0 ? "val-up" : (r.change<0 ? "val-dn" : "val-eq"), sg = r.change>0 ? "+" : "";
   const cTxt = r.change===null ? "--" : `${{sg}}${{fNum(r.change)}} (${{sg}}${{fNum(r.changePct)}}%)`;
-  document.getElementById("top-info").innerHTML = `<span class="stock-title">${{P.stockName}}(${{P.stockId}})</span><span class="tag-mode">${{P.freqLabel}}</span><span class="date-txt">${{r.date}}</span><span><span class="kv-lbl">開</span><span class="${{pCls(r.open,ref)}}">${{fNum(r.open)}}</span></span><span><span class="kv-lbl">高</span><span class="${{pCls(r.high,ref)}}">${{fNum(r.high)}}</span></span><span><span class="kv-lbl">低</span><span class="${{pCls(r.low,ref)}}">${{fNum(r.low)}}</span></span><span><span class="kv-lbl">收</span><span class="${{pCls(r.close,ref)}}">${{fNum(r.close)}} 元</span></span><span><span class="kv-lbl">量</span><span class="val-eq">${{fInt(r.vol)}} 張</span></span><span class="${{cCls}}">${{cTxt}}</span>`;
-  document.getElementById("sma-bar").innerHTML = smas.map(s => `<span style="color:${{s.color}}">SMA${{s.period}} ${{fNum(r.smas[s.period])}}${{r.smas[s.period]!==null?arr(r.smaDirs[s.period]===1):""}}</span>`).join("");
+  const curVal = (cursorPrice!==null && cursorPrice!==undefined && !Number.isNaN(cursorPrice)) ? cursorPrice : r.close;
+
+  document.getElementById("top-info").innerHTML =
+    `<span class="stock-title">${{P.stockName}}(${{P.stockId}})</span>` +
+    `<span class="tag-mode">${{P.freqLabel}}</span>` +
+    `<span class="date-txt">${{r.date}}</span>` +
+    `<span><span class="kv-lbl">開</span><span class="${{pCls(r.open,ref)}}">${{fNum(r.open)}}</span></span>` +
+    `<span><span class="kv-lbl">高</span><span class="${{pCls(r.high,ref)}}">${{fNum(r.high)}}</span></span>` +
+    `<span><span class="kv-lbl">低</span><span class="${{pCls(r.low,ref)}}">${{fNum(r.low)}}</span></span>` +
+    `<span><span class="kv-lbl">收</span><span class="${{pCls(r.close,ref)}}">${{fNum(r.close)}} 元</span></span>` +
+    `<span><span class="kv-lbl">量</span><span class="val-eq">${{fInt(r.vol)}} 張</span></span>` +
+    `<span class="${{cCls}}">${{cTxt}}</span>`;
+
+  document.getElementById("sma-bar").innerHTML = smas.map(s =>
+    `<span style="color:${{s.color}}">SMA${{s.period}} ${{fNum(r.smas[s.period])}}${{r.smas[s.period]!==null?arr(r.smaDirs[s.period]===1):""}}</span>`
+  ).join("");
+
+  const smaRows = smas.map(s =>
+    `<div class="inq-row-sma"><span class="inq-lbl" style="color:${{s.color}}">SMA${{s.period}}</span><span class="inq-val">${{fNum(r.smas[s.period])}}${{r.smas[s.period]!==null?arr(r.smaDirs[s.period]===1):""}}</span></div>`
+  ).join("");
+
+  document.getElementById("inq-kline").innerHTML =
+    `<div class="inq-top-date">${{r.date}}(${{r.wd}})</div>` +
+    `<div class="inq-row-k"><span class="inq-lbl">開</span><span class="inq-val ${{pCls(r.open,ref)}}">${{fNum(r.open)}}</span></div>` +
+    `<div class="inq-row-k"><span class="inq-lbl">高</span><span class="inq-val ${{pCls(r.high,ref)}}">${{fNum(r.high)}}</span></div>` +
+    `<div class="inq-row-k"><span class="inq-lbl">低</span><span class="inq-val ${{pCls(r.low,ref)}}">${{fNum(r.low)}}</span></div>` +
+    `<div class="inq-row-k"><span class="inq-lbl">收</span><span class="inq-val ${{pCls(r.close,ref)}}">${{fNum(r.close)}}</span></div>` +
+    `<div class="inq-row-k"><span class="inq-lbl">漲跌</span><span class="inq-val ${{cCls}}">${{r.change===null?"--":sg+fNum(r.change)}}</span></div>` +
+    `<div class="inq-row-k"><span class="inq-lbl">漲幅</span><span class="inq-val ${{cCls}}">${{r.changePct===null?"--":sg+fNum(r.changePct)+"%"}}</span></div>` +
+    `<div class="inq-row-k"><span class="inq-lbl">游標</span><span class="inq-val" style="color:#00E5FF;">${{fNum(curVal)}}</span></div>` +
+    `<div class="inq-row-k"><span class="inq-lbl">量</span><span class="inq-val">${{fInt(r.vol)}}張</span></div>` +
+    `<div class="inq-sma-hdr">均線</div>` +
+    smaRows;
+
   brokers.forEach((b, i) => {{
     const n = b.net[idx], c = b.cum[idx], nCls = n>0?"val-up":(n<0?"val-dn":"val-eq"), a = n!==0?arr(n>0):"";
-    document.getElementById(`strip-${{i}}`).innerHTML = `<span class="b-tag">${{b.isSum?"副圖四":"分點進出"}}</span><span class="b-tag">${{b.isSum?"合計加總":"追蹤券商"}}</span><span class="${{b.isSum?"b-name sum-name":"b-name"}}">${{b.name}}</span><span class="b-stat">買賣超 <span class="${{nCls}}">${{fInt(n)}}</span>${{a}} 張</span><span class="b-stat">累計買賣超 <span class="${{c>=0?"val-up":"val-dn"}}">${{fInt(c)}}</span>${{a}} 張</span>`;
+    document.getElementById(`strip-${{i}}`).innerHTML =
+      `<span class="b-tag">${{b.isSum?"副圖四":"分點進出"}}</span>` +
+      `<span class="b-tag">${{b.isSum?"合計加總":"追蹤券商"}}</span>` +
+      `<span class="${{b.isSum?"b-name sum-name":"b-name"}}">${{b.name}}</span>` +
+      `<span class="b-stat">買賣超 <span class="${{nCls}}">${{fInt(n)}}</span>${{a}} 張</span>` +
+      `<span class="b-stat">累計買賣超 <span class="${{c>=0?"val-up":"val-dn"}}">${{fInt(c)}}</span>${{a}} 張</span>`;
+
+    const barCls = b.isSum ? "inq-sec-bar gold-bar" : "inq-sec-bar";
+    const title = b.isSum ? b.shortName : `${{b.shortName}}(${{b.code}})`;
+    const blkEl = document.getElementById(`inq-brk-${{i}}`);
+    if (blkEl) {{
+      blkEl.innerHTML =
+        `<div class="${{barCls}}" title="${{title}}">${{title}}</div>` +
+        `<div class="inq-blk-body">` +
+          `<div class="inq-row"><span class="inq-lbl">買賣超</span><span class="inq-val ${{nCls}}">${{fSInt(n)}}張${{a}}</span></div>` +
+          `<div class="inq-row"><span class="inq-lbl">累計</span><span class="inq-val ${{c>=0?"val-up":"val-dn"}}">${{fSInt(c)}}張${{a}}</span></div>` +
+        `</div>`;
+    }}
   }});
-  const smaRows = smas.map(s => `<div class="inq-row"><span class="inq-lbl" style="color:${{s.color}}">SMA${{s.period}}</span><span class="inq-val">${{fNum(r.smas[s.period])}}${{r.smas[s.period]!==null?arr(r.smaDirs[s.period]===1):""}}</span></div>`).join("");
-  const bRows = brokers.map(b => {{
-    const n = b.net[idx], c = b.cum[idx], nCls = n>0?"val-up":(n<0?"val-dn":"val-eq"), a = n!==0?arr(n>0):"";
-    return `<div class="${{b.isSum?"inq-broker-grp sum-grp":"inq-broker-grp"}}"><div class="inq-broker-title">${{b.isSum?b.shortName:`${{b.shortName}}（${{b.code}}）`}}</div><div class="inq-row"><span class="inq-lbl">買賣超</span><span class="inq-val ${{nCls}}">${{fSInt(n)}} 張${{a}}</span></div><div class="inq-row"><span class="inq-lbl">累計買賣超</span><span class="inq-val ${{c>=0?"val-up":"val-dn"}}">${{fSInt(c)}} 張${{a}}</span></div></div>`;
-  }}).join("");
-  document.getElementById("inq-body").innerHTML = `<div class="inq-row"><span class="inq-lbl">時間</span><span class="inq-val">${{r.date}}(${{r.wd}})</span></div><div class="inq-row"><span class="inq-lbl">商品名稱</span><span class="inq-val" style="color:#FFD54F;">${{P.stockName}}</span></div><div class="inq-row"><span class="inq-lbl">開</span><span class="inq-val ${{pCls(r.open,ref)}}">${{fNum(r.open)}}</span></div><div class="inq-row"><span class="inq-lbl">高</span><span class="inq-val ${{pCls(r.high,ref)}}">${{fNum(r.high)}}</span></div><div class="inq-row"><span class="inq-lbl">低</span><span class="inq-val ${{pCls(r.low,ref)}}">${{fNum(r.low)}}</span></div><div class="inq-row"><span class="inq-lbl">收</span><span class="inq-val ${{pCls(r.close,ref)}}">${{fNum(r.close)}}</span></div><div class="inq-row"><span class="inq-lbl">漲跌</span><span class="inq-val ${{cCls}}">${{r.change===null?"--":sg+fNum(r.change)}}</span></div><div class="inq-row"><span class="inq-lbl">漲跌幅</span><span class="inq-val ${{cCls}}">${{r.changePct===null?"--":sg+fNum(r.changePct)+"%"}}</span></div><div class="inq-row"><span class="inq-lbl">成交量</span><span class="inq-val">${{fInt(r.vol)}} 張</span></div><div class="inq-sep"></div>${{smaRows}}${{bRows}}`;
 }}
 
+const zeroLine = {{ yAxis:0, lineStyle:{{ color:"#444854", type:"dashed", width:1 }}, label:{{ show:false }} }};
 const chart = echarts.init(document.getElementById("main-chart"), null, {{ renderer:"canvas" }});
 const series = [{{
-  name:"K線", type:"candlestick", xAxisIndex:0, yAxisIndex:0, data:ohlc,
+  id:"s-kline", name:"K線", type:"candlestick", xAxisIndex:0, yAxisIndex:0, data:ohlc,
   itemStyle:{{ color:"#FF3B30", color0:"#00E676", borderColor:"#FF3B30", borderColor0:"#00E676" }},
-  markPoint:{{ symbol:"none", label:{{ color:"#FFF", fontSize:12, fontWeight:"bold", backgroundColor:"rgba(0,0,0,0.65)", padding:[1,4] }},
-    data:[{{ type:"max", valueDim:"highest", label:{{ position:"top", formatter:p=>p.value.toFixed(2) }} }}, {{ type:"min", valueDim:"lowest", label:{{ position:"bottom", formatter:p=>p.value.toFixed(2) }} }}] }}
+  markPoint:{{
+    symbol:"none",
+    label:{{ color:"#FFF", fontSize:12, fontWeight:"bold", backgroundColor:"rgba(0,0,0,0.65)", padding:[1,4] }},
+    data:[
+      {{ type:"max", valueDim:"highest", label:{{ position:"top", formatter:p=>p.value.toFixed(2) }} }},
+      {{ type:"min", valueDim:"lowest", label:{{ position:"bottom", formatter:p=>p.value.toFixed(2) }} }}
+    ]
+  }}
 }}];
-smas.forEach(s => series.push({{ name:"SMA"+s.period, type:"line", xAxisIndex:0, yAxisIndex:0, data:records.map(r=>r.smas[s.period]), showSymbol:false, lineStyle:{{ color:s.color, width:1.15 }} }}));
+smas.forEach(s => series.push({{
+  name:"SMA"+s.period, type:"line", xAxisIndex:0, yAxisIndex:0,
+  data:records.map(r=>r.smas[s.period]), showSymbol:false, lineStyle:{{ color:s.color, width:1.15 }}
+}}));
 brokers.forEach((b, i) => {{
-  series.push({{ name:b.shortName+" 買賣超", type:"bar", xAxisIndex:i+1, yAxisIndex:1+i*2, barMaxWidth:8, data:b.net.map(v=>({{ value:v, itemStyle:{{ color:v>=0?"#FF3B30":"#00E676" }} }})), markLine:{{ silent:true, symbol:"none", lineStyle:{{ color:"#444854", type:"dashed", width:1 }}, label:{{ show:false }}, data:[{{ yAxis:0 }}] }} }});
-  series.push({{ name:b.shortName+" 累計", type:"line", xAxisIndex:i+1, yAxisIndex:2+i*2, data:b.cum, showSymbol:false, lineStyle:{{ color:b.isSum?"#FFD54F":"#E8EAED", width:b.isSum?1.65:1.35 }} }});
+  series.push({{
+    id:"s-brk-"+i, name:b.shortName+" 買賣超", type:"bar", xAxisIndex:i+1, yAxisIndex:1+i*2, barMaxWidth:8,
+    data:b.net.map(v=>({{ value:v, itemStyle:{{ color:v>=0?"#FF3B30":"#00E676" }} }})),
+    markLine:{{ silent:true, symbol:["none","none"], data:[zeroLine] }}
+  }});
+  series.push({{
+    name:b.shortName+" 累計", type:"line", xAxisIndex:i+1, yAxisIndex:2+i*2,
+    data:b.cum, showSymbol:false, lineStyle:{{ color:b.isSum?"#FFD54F":"#E8EAED", width:b.isSum?1.65:1.35 }}
+  }});
 }});
-const yAxes = [{{ gridIndex:0, position:"right", scale:true, axisLabel:{{ color:"#FFF", fontSize:11.5, formatter:v=>v.toFixed(1) }}, splitLine:{{ lineStyle:{{ color:"#221A1A" }} }}, axisLine:{{ show:true, lineStyle:{{ color:"#444854" }} }} }}];
+const yAxes = [{{
+  gridIndex:0, position:"right", scale:true,
+  axisLabel:{{ color:"#FFF", fontSize:11.5, formatter:v=>v.toFixed(1) }},
+  splitLine:{{ lineStyle:{{ color:"#221A1A" }} }},
+  axisLine:{{ show:true, lineStyle:{{ color:"#444854" }} }}
+}}];
 [1,2,3,4].forEach(g => {{
-  yAxes.push({{ gridIndex:g, position:"right", scale:true, splitNumber:3, axisLabel:{{ color:g===4?"#FFD54F":"#CFD8DC", fontSize:11, formatter:kFmt }}, splitLine:{{ lineStyle:{{ color:g===4?"#262112":"#1B1D24" }} }}, axisLine:{{ show:true, lineStyle:{{ color:g===4?"#6E5A1E":"#444854" }} }} }});
+  yAxes.push({{
+    gridIndex:g, position:"right", scale:true, splitNumber:3,
+    axisLabel:{{ color:g===4?"#FFD54F":"#CFD8DC", fontSize:11, formatter:kFmt }},
+    splitLine:{{ lineStyle:{{ color:g===4?"#262112":"#1B1D24" }} }},
+    axisLine:{{ show:true, lineStyle:{{ color:g===4?"#6E5A1E":"#444854" }} }}
+  }});
   yAxes.push({{ gridIndex:g, position:"left", scale:true, show:false }});
 }});
 chart.setOption({{
   backgroundColor:"#000", animation:false,
-  axisPointer:{{ link:[{{ xAxisIndex:"all" }}], lineStyle:{{ color:"#9AA0A6", width:1, type:"dashed" }}, crossStyle:{{ color:"#9AA0A6", width:1, type:"dashed" }} }},
-  tooltip:{{ trigger:"axis", axisPointer:{{ type:"cross" }}, backgroundColor:"transparent", borderWidth:0, extraCssText:"display:none !important;", formatter:()=>"" }},
-  grid:[{{ left:8, right:68, top:14, height:280 }}, {{ left:8, right:68, top:332, height:118 }}, {{ left:8, right:68, top:488, height:118 }}, {{ left:8, right:68, top:644, height:118 }}, {{ left:8, right:68, top:800, height:118 }}],
-  xAxis:[0,1,2,3,4].map(idx => ({{ type:"category", gridIndex:idx, data:dates, boundaryGap:true, axisLine:{{ lineStyle:{{ color:"#444854" }} }}, axisTick:{{ show:idx===4 }}, axisLabel:{{ show:idx===4, color:"#CFD8DC", fontSize:11 }}, splitLine:{{ show:true, lineStyle:{{ color:"#1C1E24", width:1 }} }}, axisPointer:{{ label:{{ show:idx===4, backgroundColor:"#2962FF", color:"#FFF" }} }} }})),
+  axisPointer:{{ show:false, link:[{{ xAxisIndex:"all" }}], lineStyle:{{ color:"#9AA0A6", width:1, type:"dashed" }}, crossStyle:{{ color:"#9AA0A6", width:1, type:"dashed" }} }},
+  tooltip:{{ show:false, trigger:"axis", axisPointer:{{ type:"cross" }}, backgroundColor:"transparent", borderWidth:0, extraCssText:"display:none !important;", formatter:()=>"" }},
+  grid:[
+    {{ left:8, right:68, top:14, height:280 }},
+    {{ left:8, right:68, top:332, height:118 }},
+    {{ left:8, right:68, top:488, height:118 }},
+    {{ left:8, right:68, top:644, height:118 }},
+    {{ left:8, right:68, top:800, height:118 }}
+  ],
+  xAxis:[0,1,2,3,4].map(idx => ({{
+    type:"category", gridIndex:idx, data:dates, boundaryGap:true,
+    axisLine:{{ lineStyle:{{ color:"#444854" }} }},
+    axisTick:{{ show:idx===4 }},
+    axisLabel:{{ show:idx===4, color:"#CFD8DC", fontSize:11 }},
+    splitLine:{{ show:true, lineStyle:{{ color:"#1C1E24", width:1 }} }},
+    axisPointer:{{ label:{{ show:idx===4, backgroundColor:"#2962FF", color:"#FFF" }} }}
+  }})),
   yAxis:yAxes,
-  dataZoom:[{{ type:"inside", xAxisIndex:[0,1,2,3,4], start:0, end:100 }}, {{ type:"slider", xAxisIndex:[0,1,2,3,4], bottom:6, height:18, borderColor:"#333844", backgroundColor:"#0D0F14", fillerColor:"rgba(64,196,255,0.2)", textStyle:{{ color:"#CFD8DC", fontSize:10 }}, start:0, end:100 }}],
+  dataZoom:[
+    {{ type:"inside", xAxisIndex:[0,1,2,3,4], start:0, end:100 }},
+    {{ type:"slider", xAxisIndex:[0,1,2,3,4], bottom:6, height:18, borderColor:"#333844", backgroundColor:"#0D0F14", fillerColor:"rgba(64,196,255,0.2)", textStyle:{{ color:"#CFD8DC", fontSize:10 }}, start:0, end:100 }}
+  ],
   series
 }});
-if (records.length>0) updatePanels(records.length-1);
-chart.on("updateAxisPointer", e => {{ if (e.axesInfo && e.axesInfo.length>0 && typeof e.axesInfo[0].value==="number") updatePanels(e.axesInfo[0].value); }});
+
+let lockMode = true;
+let lockedIdx = Math.max(0, records.length - 1);
+let lockedPrice = records.length > 0 ? records[lockedIdx].close : null;
+
+function applyLockLines(idx, priceVal) {{
+  if (!records.length || idx < 0 || idx >= records.length) return;
+  const dStr = dates[idx];
+  const vLine = {{ xAxis:dStr, lineStyle:{{ color:"#00E5FF", type:"solid", width:1.25 }}, label:{{ show:false }} }};
+  const vLineBottom = {{
+    xAxis:dStr, lineStyle:{{ color:"#00E5FF", type:"solid", width:1.25 }},
+    label:{{ show:true, position:"start", distance:4, formatter:()=>dStr, backgroundColor:"#006978", color:"#FFF", fontWeight:"bold", fontSize:11.5, padding:[2,6], borderRadius:2 }}
+  }};
+  const kData = [vLine];
+  if (priceVal !== null && priceVal !== undefined && !Number.isNaN(priceVal)) {{
+    kData.push({{
+      yAxis:priceVal, lineStyle:{{ color:"#00E5FF", type:"solid", width:1, opacity:0.75 }},
+      label:{{ show:true, position:"end", formatter:()=>Number(priceVal).toFixed(2), backgroundColor:"#006978", color:"#FFF", fontWeight:"bold", fontSize:11, padding:[2,5], borderRadius:2 }}
+    }});
+  }}
+  const mlBase = {{ silent:true, symbol:["none","none"], animation:false, z:12 }};
+  const upd = [{{ id:"s-kline", markLine:{{ ...mlBase, data:kData }} }}];
+  brokers.forEach((_, i) => {{
+    upd.push({{ id:"s-brk-"+i, markLine:{{ ...mlBase, data:[zeroLine, i===brokers.length-1 ? vLineBottom : vLine] }} }});
+  }});
+  chart.setOption({{ series: upd }});
+}}
+
+function clearLockLines() {{
+  const mlBase = {{ silent:true, symbol:["none","none"], animation:false }};
+  const upd = [{{ id:"s-kline", markLine:{{ ...mlBase, data:[] }} }}];
+  brokers.forEach((_, i) => upd.push({{ id:"s-brk-"+i, markLine:{{ ...mlBase, data:[zeroLine] }} }}));
+  chart.setOption({{ series: upd }});
+}}
+
+const modeBtn = document.getElementById("toggle-lock-btn");
+const wrapperEl = document.getElementById("chart-wrapper");
+
+function setLockMode(isLock) {{
+  lockMode = isLock;
+  modeBtn.textContent = isLock ? "模式：XQ點擊鎖定" : "模式：滑鼠跟隨";
+  modeBtn.classList.toggle("active-lock", isLock);
+  chart.setOption({{ tooltip:{{ show:!isLock }}, axisPointer:{{ show:!isLock }} }});
+  if (isLock) {{ applyLockLines(lockedIdx, lockedPrice); updatePanels(lockedIdx, lockedPrice); }}
+  else {{ clearLockLines(); }}
+}}
+
+modeBtn.addEventListener("click", () => setLockMode(!lockMode));
+if (records.length > 0) {{ applyLockLines(lockedIdx, lockedPrice); updatePanels(lockedIdx, lockedPrice); }}
+
+chart.on("updateAxisPointer", e => {{
+  if (lockMode) return;
+  if (e.axesInfo && e.axesInfo.length > 0 && typeof e.axesInfo[0].value === "number") {{
+    lockedIdx = e.axesInfo[0].value;
+    lockedPrice = records[lockedIdx].close;
+    updatePanels(lockedIdx, lockedPrice);
+  }}
+}});
+
+let downPos = null;
+const zr = chart.getZr();
+zr.on("mousedown", e => {{ downPos = [e.offsetX, e.offsetY]; }});
+zr.on("mouseup", e => {{
+  if (!downPos) return;
+  const dist = Math.hypot(e.offsetX - downPos[0], e.offsetY - downPos[1]);
+  downPos = null;
+  if (dist > 6) return;
+  const pt = [e.offsetX, e.offsetY];
+  let hitGrid = -1;
+  for (let g = 0; g < 5; g++) {{
+    if (chart.containPixel({{ gridIndex: g }}, pt)) {{ hitGrid = g; break; }}
+  }}
+  if (hitGrid === -1) return;
+  const coord = chart.convertFromPixel({{ gridIndex: hitGrid }}, pt);
+  if (!coord || Number.isNaN(coord[0])) return;
+  lockedIdx = Math.max(0, Math.min(records.length - 1, Math.round(coord[0])));
+  lockedPrice = (hitGrid === 0 && !Number.isNaN(coord[1])) ? Number(coord[1]) : records[lockedIdx].close;
+  if (!lockMode) setLockMode(true);
+  else {{ applyLockLines(lockedIdx, lockedPrice); updatePanels(lockedIdx, lockedPrice); }}
+  wrapperEl.focus();
+}});
+
+wrapperEl.addEventListener("keydown", e => {{
+  if (!records.length) return;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {{
+    e.preventDefault();
+    lockedIdx = Math.max(0, Math.min(records.length - 1, lockedIdx + (e.key === "ArrowLeft" ? -1 : 1)));
+    lockedPrice = records[lockedIdx].close;
+    if (!lockMode) setLockMode(true);
+    else {{ applyLockLines(lockedIdx, lockedPrice); updatePanels(lockedIdx, lockedPrice); }}
+  }}
+}});
+
+const inqPanel = document.getElementById("inquiry-panel");
+const tBtn = document.getElementById("toggle-inq-btn");
+tBtn.addEventListener("click", () => {{
+  const hidden = inqPanel.style.display === "none";
+  inqPanel.style.display = hidden ? "block" : "none";
+  tBtn.textContent = hidden ? "隱藏 查價欄" : "開啟 查價欄";
+  chart.resize();
+}});
+
 window.addEventListener("resize", () => chart.resize());
-const inqBox = document.getElementById("inquiry-box"), tBtn = document.getElementById("toggle-inq-btn");
-const setVis = v => {{ inqBox.style.display = v?"block":"none"; tBtn.textContent = v?"隱藏 查價視窗":"開啟 查價視窗"; }};
-tBtn.addEventListener("click", () => setVis(inqBox.style.display==="none"));
-document.getElementById("inq-close-btn").addEventListener("click", () => setVis(false));
-let drag=false, ox=0, oy=0;
-document.getElementById("inq-drag-handle").addEventListener("mousedown", e => {{ drag=true; ox=e.clientX-inqBox.offsetLeft; oy=e.clientY-inqBox.offsetTop; }});
-document.addEventListener("mousemove", e => {{ if (!drag) return; const p=inqBox.parentElement; inqBox.style.left=Math.max(0,Math.min(e.clientX-ox,p.clientWidth-inqBox.offsetWidth))+"px"; inqBox.style.top=Math.max(0,Math.min(e.clientY-oy,p.clientHeight-inqBox.offsetHeight))+"px"; }});
-document.addEventListener("mouseup", () => {{ drag=false; }});
 </script></body></html>"""
     components.html(html_code, height=1052, scrolling=False)
 
 
 def on_freq_change() -> None:
     fl = st.session_state.get("chart_freq_label", "還原日線")
-    st.session_state["chart_range_preset"] = "近 6 個月" if fl == "還原日線" else ("近 2 年" if fl == "還原週線" else "近 5 年")
+    preset = "近 6 個月" if fl == "還原日線" else ("近 2 年" if fl == "還原週線" else "近 5 年")
+    st.session_state["chart_range_preset"] = preset
+    st.session_state["_persist_chart_range_preset"] = preset
 
 
 def render_broker_selector(slot_num: int, firms: list[dict], branches_by_firm: dict[str, list[dict]], default_firm_code: str) -> dict:
@@ -757,19 +993,14 @@ if "init_done" not in st.session_state:
     st.session_state["chart_range_preset"] = "近 6 個月"
     st.session_state["_persist_chart_range_preset"] = "近 6 個月"
 
+if "page_mode" not in st.session_state or st.session_state["page_mode"] not in PAGE_OPTIONS:
+    st.session_state["page_mode"] = "分點籌碼看盤"
+
 with st.sidebar:
     st.markdown("### 功能分頁")
     page_mode = st.radio(
         "選擇功能",
-        [
-            "分點籌碼看盤",
-            "連買連賣選股",
-            "依照日期籌碼",
-            "三大法人統計",
-            "蘭弦大盤",
-            "第四副圖三週期選股",
-            "週集保大戶看盤",
-        ],
+        PAGE_OPTIONS,
         key="page_mode",
         label_visibility="collapsed",
     )
@@ -789,3 +1020,5 @@ elif page_mode == "第四副圖三週期選股":
     app5.render_page(load_full_broker_directory)
 elif page_mode == "週集保大戶看盤":
     app6.render_page()
+elif page_mode == "週集保大戶選股":
+    app7.render_page()
