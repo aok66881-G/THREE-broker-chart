@@ -26,8 +26,9 @@ DEFAULT_HEADERS = getattr(
 FREQ_OPTIONS = {
     "還原日線": ("D", "還原日線圖"),
     "還原週線": ("W", "還原週線圖"),
+    "還原月線": ("M", "還原月線圖"),
 }
-RANGE_PRESETS = ["近 3 個月", "近 6 個月", "近 1 年", "近 2 年", "近 3 年", "自訂日期"]
+RANGE_PRESETS = ["近 3 個月", "近 6 個月", "近 1 年", "近 2 年", "近 3 年", "近 5 年", "自訂日期"]
 SMA_CONFIG = [
     (5, "#FF8A65"),
     (10, "#4FC3F7"),
@@ -98,11 +99,12 @@ def _parse_level_bounds(level_str: str) -> tuple[str, float, float]:
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_price_history(stock_id: str, market: str, start_date: date, end_date: date, freq: str = "D") -> pd.DataFrame:
     """抓取還原日線 OHLCV（並以交易所最新收盤補強當日資料）。"""
-    fetch_start = (
-        min(start_date - timedelta(days=2000), date(2010, 1, 1))
-        if freq == "W"
-        else start_date - timedelta(days=420)
-    )
+    if freq == "M":
+        fetch_start = date(2000, 1, 1)
+    elif freq == "W":
+        fetch_start = min(start_date - timedelta(days=2000), date(2010, 1, 1))
+    else:
+        fetch_start = start_date - timedelta(days=420)
     fetch_end = end_date + timedelta(days=3)
 
     symbols = [f"{stock_id}.TWO", f"{stock_id}.TW"] if market == "TWO" else [f"{stock_id}.TW", f"{stock_id}.TWO"]
@@ -134,7 +136,6 @@ def _fetch_price_history(stock_id: str, market: str, start_date: date, end_date:
     if df.empty:
         return pd.DataFrame()
 
-    # 若 yfinance 尚未更新最新一日收盤，以 directory 補強
     directory = common.fetch_tw_stock_directory()
     info = directory.get(stock_id, {})
     if info.get("date_str") and None not in (info.get("open"), info.get("high"), info.get("low"), info.get("close")):
@@ -171,7 +172,7 @@ def _fetch_tdcc_finmind(
     params = {
         "dataset": "TaiwanStockHoldingSharesPer",
         "data_id": stock_id,
-        "start_date": (start_date - timedelta(days=45)).strftime("%Y-%m-%d"),
+        "start_date": (start_date - timedelta(days=75)).strftime("%Y-%m-%d"),
     }
     if token.strip():
         params["token"] = token.strip()
@@ -359,6 +360,24 @@ def _resample_weekly_price(price_df: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def _resample_monthly_price(price_df: pd.DataFrame) -> pd.DataFrame:
+    """將日線 OHLCV 合成自然月 K（日期標記該月最後交易日）。"""
+    df = price_df.copy()
+    df["mo"] = df["dt"].dt.to_period("M")
+    return (
+        df.groupby("mo", sort=True)
+        .agg(
+            dt=("dt", "last"),
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            vol_lots=("vol_lots", "sum"),
+        )
+        .reset_index(drop=True)
+    )
+
+
 def _align_price_and_tdcc(
     price_df: pd.DataFrame,
     tdcc_df: pd.DataFrame,
@@ -366,8 +385,13 @@ def _align_price_and_tdcc(
     display_start: date,
     display_end: date,
 ) -> pd.DataFrame:
-    """計算均線、量均線並將每週集保資料對齊至日 K 或週 K。"""
-    base = _resample_weekly_price(price_df) if freq_code == "W" else price_df.copy()
+    """計算均線、量均線並將每週集保資料對齊至日 K、週 K 或月 K。"""
+    if freq_code == "M":
+        base = _resample_monthly_price(price_df)
+    elif freq_code == "W":
+        base = _resample_weekly_price(price_df)
+    else:
+        base = price_df.copy()
 
     for win, _ in SMA_CONFIG:
         base[f"SMA{win}"] = base["close"].rolling(win).mean()
@@ -382,8 +406,8 @@ def _align_price_and_tdcc(
     base["chg"] = base["close"] - base["prev_close"]
     base["chg_pct"] = (base["chg"] / base["prev_close"]) * 100.0
 
-    # 週線模式允許 +2 天容差（防集保日期落在週六）
-    base["align_dt"] = base["dt"] + (pd.Timedelta(days=2) if freq_code == "W" else pd.Timedelta(days=0))
+    # 週線／月線模式允許 +2 天容差（防集保日期落在週六）
+    base["align_dt"] = base["dt"] + (pd.Timedelta(days=2) if freq_code in ("W", "M") else pd.Timedelta(days=0))
     merged = pd.merge_asof(
         base.sort_values("align_dt"),
         tdcc_df.sort_values("tdcc_dt"),
@@ -391,6 +415,16 @@ def _align_price_and_tdcc(
         right_on="tdcc_dt",
         direction="backward",
     )
+
+    # 月線模式改以「較上月增減」計算紅綠柱與增減數值
+    if freq_code == "M":
+        merged["big_pct_chg"] = merged["big_pct"].diff().round(2)
+        merged["big_lots_chg"] = merged["big_lots"].diff().round(1)
+        merged["big_people_chg"] = merged["big_people"].diff()
+        merged["retail_pct_chg"] = merged["retail_pct"].diff().round(2)
+        merged["retail_lots_chg"] = merged["retail_lots"].diff().round(1)
+        merged["retail_people_chg"] = merged["retail_people"].diff()
+        merged["total_people_chg"] = merged["total_people"].diff()
 
     merged = merged[
         (merged["dt"] >= pd.Timestamp(display_start)) & (merged["dt"] <= pd.Timestamp(display_end))
@@ -424,8 +458,9 @@ def _render_xq_tdcc_chart(
     merged: pd.DataFrame,
     big_label: str,
     retail_label: str,
+    chg_unit: str = "週增減",
 ) -> None:
-    """完全對齊「分點籌碼看盤」的 XQ 暗黑五層介面（含固定可拖曳查價視窗與四組即時副圖列）。"""
+    """XQ 暗黑五層介面：右側固定查價欄（不遮圖、不移動）＋ 點擊鎖定日期與鍵盤 ←/→ 切換。"""
     records = []
     for _, r in merged.iterrows():
         records.append(
@@ -457,16 +492,16 @@ def _render_xq_tdcc_chart(
                 "bpChg": None if pd.isna(r["big_pct_chg"]) else round(float(r["big_pct_chg"]), 2),
                 "bl": None if pd.isna(r["big_lots"]) else round(float(r["big_lots"]), 1),
                 "blChg": None if pd.isna(r["big_lots_chg"]) else round(float(r["big_lots_chg"]), 1),
-                "bn": None if pd.isna(r["big_people"]) else int(r["big_people"]),
-                "bnChg": None if pd.isna(r["big_people_chg"]) else int(r["big_people_chg"]),
+                "bn": None if pd.isna(r["big_people"]) else int(round(float(r["big_people"]))),
+                "bnChg": None if pd.isna(r["big_people_chg"]) else int(round(float(r["big_people_chg"]))),
                 "rp": None if pd.isna(r["retail_pct"]) else round(float(r["retail_pct"]), 2),
                 "rpChg": None if pd.isna(r["retail_pct_chg"]) else round(float(r["retail_pct_chg"]), 2),
                 "rl": None if pd.isna(r["retail_lots"]) else round(float(r["retail_lots"]), 1),
                 "rlChg": None if pd.isna(r["retail_lots_chg"]) else round(float(r["retail_lots_chg"]), 1),
-                "rn": None if pd.isna(r["retail_people"]) else int(r["retail_people"]),
-                "rnChg": None if pd.isna(r["retail_people_chg"]) else int(r["retail_people_chg"]),
-                "tn": None if pd.isna(r["total_people"]) else int(r["total_people"]),
-                "tnChg": None if pd.isna(r["total_people_chg"]) else int(r["total_people_chg"]),
+                "rn": None if pd.isna(r["retail_people"]) else int(round(float(r["retail_people"]))),
+                "rnChg": None if pd.isna(r["retail_people_chg"]) else int(round(float(r["retail_people_chg"]))),
+                "tn": None if pd.isna(r["total_people"]) else int(round(float(r["total_people"]))),
+                "tnChg": None if pd.isna(r["total_people_chg"]) else int(round(float(r["total_people_chg"]))),
             }
         )
 
@@ -505,6 +540,7 @@ def _render_xq_tdcc_chart(
             "freqLabel": freq_title,
             "bigLabel": big_label,
             "retailLabel": retail_label,
+            "chgUnit": chg_unit,
             "latestTdcc": latest_tdcc_mmdd,
             "records": records,
             "smas": [{"period": str(p), "color": c} for p, c in SMA_CONFIG],
@@ -524,45 +560,58 @@ def _render_xq_tdcc_chart(
 <style>
   * {{ box-sizing:border-box; margin:0; padding:0; }}
   body {{ background:#000; color:#E8EAED; font-family:"Microsoft JhengHei",Consolas,monospace; overflow:hidden; user-select:none; }}
-  .wrapper {{ width:100%; height:1042px; display:flex; flex-direction:column; background:#000; border:1px solid #3A3D45; }}
+  .wrapper {{ width:100%; height:1042px; display:flex; flex-direction:column; background:#000; border:1px solid #3A3D45; outline:none; }}
   .top-header {{ height:34px; background:#08090C; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; justify-content:space-between; font-size:14px; white-space:nowrap; overflow:hidden; }}
-  .top-left {{ display:flex; align-items:center; gap:10px; }}
+  .top-left {{ display:flex; align-items:center; gap:10px; overflow:hidden; }}
+  .top-right {{ display:flex; align-items:center; gap:6px; flex-shrink:0; }}
   .stock-title {{ color:#FFD54F; font-weight:700; font-size:15px; }}
   .tag-mode {{ color:#82B1FF; background:#132036; border:1px solid #2B4570; padding:1px 6px; border-radius:3px; font-size:12px; font-weight:700; }}
   .date-txt {{ color:#FFF; font-weight:700; }} .kv-lbl {{ color:#C5CAE9; margin-right:2px; }}
   .val-up {{ color:#FF4444; font-weight:700; }} .val-dn {{ color:#00E676; font-weight:700; }} .val-eq {{ color:#FFF; font-weight:700; }}
   .btn-toggle {{ background:#1E2430; color:#FFF; border:1px solid #5C667A; border-radius:3px; padding:3px 9px; font-size:12px; cursor:pointer; }}
+  .btn-toggle.active-lock {{ border-color:#00E5FF; color:#00E5FF; background:#0A2229; }}
   .sma-bar {{ height:25px; background:#000; border-bottom:1px solid #2B1A1A; padding:0 10px; display:flex; align-items:center; gap:14px; font-size:13px; font-weight:700; white-space:nowrap; overflow:hidden; }}
-  .chart-area {{ position:relative; width:100%; height:980px; background:#000; }}
-  #main-chart {{ width:100%; height:100%; }}
+  .main-body {{ display:flex; flex-direction:row; width:100%; height:980px; background:#000; }}
+  .chart-area {{ position:relative; flex:1; min-width:0; height:100%; background:#000; }}
+  #main-chart {{ width:100%; height:100%; cursor:crosshair; }}
   .sub-strip {{ position:absolute; left:0; right:68px; height:24px; background:rgba(12,13,18,0.94); border-top:1px solid #7A2929; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; gap:12px; font-size:12.5px; pointer-events:none; z-index:5; white-space:nowrap; overflow:hidden; }}
   .sub-strip.gold-strip {{ border-top:1px solid #D4A017; background:rgba(24,19,8,0.95); }}
   .b-tag {{ color:#B0BEC5; }} .b-stat {{ color:#D0D4DC; }}
   .b-name {{ background:#191D26; border:1px solid #4A5162; color:#FFF; padding:1px 8px; font-weight:700; border-radius:2px; }}
   .b-name.gold-name {{ background:#2C230B; border:1px solid #D4A017; color:#FFD54F; }}
-  #inquiry-box {{ position:absolute; top:22px; left:56%; width:262px; background:rgba(8,9,12,0.95); border:2px solid #9AA0A6; box-shadow:0 6px 22px rgba(0,0,0,0.85); z-index:20; font-size:12px; }}
-  .inq-header {{ background:linear-gradient(180deg,#CFD6DF,#99A3B0); color:#111; font-weight:700; padding:3px 8px; display:flex; justify-content:space-between; align-items:center; cursor:move; }}
-  .inq-close {{ background:#D32F2F; color:#FFF; border:none; width:18px; height:18px; line-height:16px; font-weight:700; cursor:pointer; border-radius:2px; }}
-  .inq-body {{ padding:4px 8px 6px 8px; }}
-  .inq-row {{ display:flex; justify-content:space-between; align-items:center; padding:1px 0; border-bottom:1px solid #1C1F26; }}
-  .inq-row:last-child {{ border-bottom:none; }}
-  .inq-lbl {{ color:#CFD8DC; }} .inq-val {{ color:#FFF; font-family:Consolas,monospace; font-weight:700; }}
-  .inq-sep {{ height:1px; background:#454A54; margin:3px 0; }}
-  .inq-grp {{ border:1px solid #7A2929; background:rgba(30,12,12,0.35); padding:2px 5px; margin-top:3px; }}
-  .inq-grp.gold-grp {{ border:1px solid #D4A017; background:rgba(45,34,8,0.45); }}
-  .inq-grp-title {{ color:#FFD54F; font-size:11px; font-weight:700; border-bottom:1px solid #3A2222; padding-bottom:1px; margin-bottom:1px; display:flex; justify-content:space-between; }}
+
+  /* 右側固定查價欄（仿 XQ 固定查價列） */
+  #inquiry-panel {{ width:256px; flex-shrink:0; height:100%; background:#05070A; border-left:2px solid #4A5162; display:flex; flex-direction:column; overflow-y:auto; font-size:12.5px; }}
+  .inq-top-date {{ background:#101726; border-bottom:1px solid #3B4761; padding:6px 8px; text-align:center; font-weight:700; color:#00E5FF; font-size:13.5px; }}
+  .inq-hint {{ background:#0B0E14; border-bottom:1px solid #232A38; padding:3px 8px; text-align:center; color:#8A94A6; font-size:11px; }}
+  .inq-sec-bar {{ background:#0E238A; color:#FFFFFF; font-weight:700; text-align:center; padding:3px 6px; font-size:12.5px; border-top:1px solid #2C48C2; border-bottom:1px solid #1C2E7A; margin-top:4px; }}
+  .inq-sec-bar.gold-bar {{ background:#4A3608; color:#FFD54F; border-top:1px solid #B88A1E; border-bottom:1px solid #755810; }}
+  .inq-sec-sub {{ color:#CBD5E1; font-weight:400; font-size:11px; margin-left:4px; }}
+  .inq-body {{ padding:2px 0 8px 0; }}
+  .inq-row {{ display:flex; justify-content:space-between; align-items:center; padding:2.5px 9px; border-bottom:1px solid #161A22; }}
+  .inq-lbl {{ color:#CFD8DC; }}
+  .inq-val {{ color:#FFF; font-family:Consolas,monospace; font-weight:700; }}
 </style></head><body>
-<div class="wrapper">
-  <div class="top-header"><div class="top-left" id="top-info"></div><button class="btn-toggle" id="toggle-inq-btn">隱藏 查價視窗</button></div>
+<div class="wrapper" id="chart-wrapper" tabindex="0">
+  <div class="top-header">
+    <div class="top-left" id="top-info"></div>
+    <div class="top-right">
+      <button class="btn-toggle active-lock" id="toggle-lock-btn" title="點擊圖表鎖定日期，按 ← / → 鍵可微調">模式：XQ點擊鎖定</button>
+      <button class="btn-toggle" id="toggle-inq-btn">隱藏 查價欄</button>
+    </div>
+  </div>
   <div class="sma-bar" id="sma-bar"></div>
-  <div class="chart-area">
-    <div id="main-chart"></div>
-    <div class="sub-strip" id="strip-0" style="top:304px;"></div>
-    <div class="sub-strip" id="strip-1" style="top:460px;"></div>
-    <div class="sub-strip" id="strip-2" style="top:616px;"></div>
-    <div class="sub-strip gold-strip" id="strip-3" style="top:772px;"></div>
-    <div id="inquiry-box">
-      <div class="inq-header" id="inq-drag-handle"><span>查價</span><button class="inq-close" id="inq-close-btn">×</button></div>
+  <div class="main-body">
+    <div class="chart-area">
+      <div id="main-chart"></div>
+      <div class="sub-strip" id="strip-0" style="top:304px;"></div>
+      <div class="sub-strip" id="strip-1" style="top:460px;"></div>
+      <div class="sub-strip" id="strip-2" style="top:616px;"></div>
+      <div class="sub-strip gold-strip" id="strip-3" style="top:772px;"></div>
+    </div>
+    <div id="inquiry-panel">
+      <div class="inq-top-date" id="inq-top-date">--</div>
+      <div class="inq-hint">點擊日期鎖定不動・鍵盤 ← / → 切換</div>
       <div class="inq-body" id="inq-body"></div>
     </div>
   </div>
@@ -587,11 +636,12 @@ const dBadge = (v, d=0, suf="") => {{
 }};
 const cClsOf = v => (v===null||v===undefined||v===0) ? "val-eq" : (v>0 ? "val-up" : "val-dn");
 
-function updatePanels(idx) {{
+function updatePanels(idx, cursorPrice = null) {{
   if (idx<0 || idx>=records.length) return;
   const r = records[idx], ref = r.prevClose;
   const cCls = r.change>0 ? "val-up" : (r.change<0 ? "val-dn" : "val-eq"), sg = r.change>0 ? "+" : "";
   const cTxt = r.change===null ? "--" : `${{sg}}${{fNum(r.change)}} (${{sg}}${{fNum(r.changePct)}}%)`;
+  const curVal = (cursorPrice!==null && cursorPrice!==undefined && !Number.isNaN(cursorPrice)) ? cursorPrice : r.close;
 
   document.getElementById("top-info").innerHTML =
     `<span class="stock-title">${{P.stockName}}(${{P.stockId}})</span>` +
@@ -632,44 +682,43 @@ function updatePanels(idx) {{
     `<span class="b-stat">總持股人數 <span class="${{cClsOf(r.tnChg)}}">${{fInt(r.tn)}}</span> 人${{dBadge(r.tnChg,0,"")}}</span>` +
     `<span class="b-tag">統計日 ${{r.tdccDate}}</span>`;
 
+  document.getElementById("inq-top-date").textContent = `${{r.date}}(${{r.wd}})  ${{P.stockName}}`;
+
   const smaRows = smas.map(s =>
     `<div class="inq-row"><span class="inq-lbl" style="color:${{s.color}}">SMA${{s.period}}</span><span class="inq-val">${{fNum(r.smas[s.period])}}${{r.smas[s.period]!==null?arr(r.smaDirs[s.period]===1):""}}</span></div>`
   ).join("");
 
   document.getElementById("inq-body").innerHTML =
-    `<div class="inq-row"><span class="inq-lbl">時間</span><span class="inq-val">${{r.date}}(${{r.wd}})</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">商品名稱</span><span class="inq-val" style="color:#FFD54F;">${{P.stockName}}</span></div>` +
     `<div class="inq-row"><span class="inq-lbl">開</span><span class="inq-val ${{pCls(r.open,ref)}}">${{fNum(r.open)}}</span></div>` +
     `<div class="inq-row"><span class="inq-lbl">高</span><span class="inq-val ${{pCls(r.high,ref)}}">${{fNum(r.high)}}</span></div>` +
     `<div class="inq-row"><span class="inq-lbl">低</span><span class="inq-val ${{pCls(r.low,ref)}}">${{fNum(r.low)}}</span></div>` +
     `<div class="inq-row"><span class="inq-lbl">收</span><span class="inq-val ${{pCls(r.close,ref)}}">${{fNum(r.close)}}</span></div>` +
     `<div class="inq-row"><span class="inq-lbl">漲跌</span><span class="inq-val ${{cCls}}">${{r.change===null?"--":sg+fNum(r.change)}}</span></div>` +
     `<div class="inq-row"><span class="inq-lbl">漲跌幅</span><span class="inq-val ${{cCls}}">${{r.changePct===null?"--":sg+fNum(r.changePct)+"%"}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">成交量</span><span class="inq-val">${{fInt(r.vol)}} 張</span></div>` +
-    `<div class="inq-sep"></div>` +
+    `<div class="inq-row"><span class="inq-lbl">游標</span><span class="inq-val" style="color:#00E5FF;">${{fNum(curVal)}}</span></div>` +
+    `<div class="inq-sec-bar">均線指標</div>` +
     smaRows +
-    `<div class="inq-grp">` +
-      `<div class="inq-grp-title"><span>大戶持股（${{P.bigLabel}}）</span><span style="color:#9AA0A6;font-weight:400;">${{r.tdccDate}}</span></div>` +
-      `<div class="inq-row"><span class="inq-lbl">大戶持股比例</span><span class="inq-val ${{cClsOf(r.bpChg)}}">${{fNum(r.bp)}}%${{dBadge(r.bpChg,2,"%")}}</span></div>` +
-      `<div class="inq-row"><span class="inq-lbl">持股張數</span><span class="inq-val">${{fWan(r.bl)}} 張</span></div>` +
-      `<div class="inq-row"><span class="inq-lbl">持股人數</span><span class="inq-val">${{fInt(r.bn)}} 人${{dBadge(r.bnChg,0,"")}}</span></div>` +
-    `</div>` +
-    `<div class="inq-grp">` +
-      `<div class="inq-grp-title"><span>散戶持股（${{P.retailLabel}}）</span></div>` +
-      `<div class="inq-row"><span class="inq-lbl">散戶持股比例</span><span class="inq-val ${{cClsOf(r.rpChg)}}">${{fNum(r.rp)}}%${{dBadge(r.rpChg,2,"%")}}</span></div>` +
-      `<div class="inq-row"><span class="inq-lbl">持股張數</span><span class="inq-val">${{fWan(r.rl)}} 張</span></div>` +
-      `<div class="inq-row"><span class="inq-lbl">持股人數</span><span class="inq-val">${{fInt(r.rn)}} 人${{dBadge(r.rnChg,0,"")}}</span></div>` +
-    `</div>` +
-    `<div class="inq-grp gold-grp">` +
-      `<div class="inq-grp-title"><span>總持股人數</span><span style="color:#9AA0A6;font-weight:400;">週增減</span></div>` +
-      `<div class="inq-row"><span class="inq-lbl">總持股人數</span><span class="inq-val ${{cClsOf(r.tnChg)}}">${{fInt(r.tn)}} 人${{dBadge(r.tnChg,0,"")}}</span></div>` +
-    `</div>`;
+    `<div class="inq-sec-bar">成交量</div>` +
+    `<div class="inq-row"><span class="inq-lbl">成交量</span><span class="inq-val">${{fInt(r.vol)}} 張</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl" style="color:#FFD54F;">MA5</span><span class="inq-val">${{fInt(r.vma5)}} 張${{r.vma5!==null?arr(r.vma5Dir===1):""}}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl" style="color:#4FC3F7;">MA10</span><span class="inq-val">${{fInt(r.vma10)}} 張${{r.vma10!==null?arr(r.vma10Dir===1):""}}</span></div>` +
+    `<div class="inq-sec-bar">大戶持股<span class="inq-sec-sub">(${{P.bigLabel}}・${{P.chgUnit}})</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">統計日</span><span class="inq-val" style="color:#9AA0A6;">${{r.tdccDate}}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">大戶持股比例</span><span class="inq-val ${{cClsOf(r.bpChg)}}">${{fNum(r.bp)}}%${{dBadge(r.bpChg,2,"%")}}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">持股張數</span><span class="inq-val">${{fWan(r.bl)}} 張</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">持股人數</span><span class="inq-val">${{fInt(r.bn)}} 人${{dBadge(r.bnChg,0,"")}}</span></div>` +
+    `<div class="inq-sec-bar">散戶持股<span class="inq-sec-sub">(${{P.retailLabel}}・${{P.chgUnit}})</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">散戶持股比例</span><span class="inq-val ${{cClsOf(r.rpChg)}}">${{fNum(r.rp)}}%${{dBadge(r.rpChg,2,"%")}}</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">持股張數</span><span class="inq-val">${{fWan(r.rl)}} 張</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">持股人數</span><span class="inq-val">${{fInt(r.rn)}} 人${{dBadge(r.rnChg,0,"")}}</span></div>` +
+    `<div class="inq-sec-bar gold-bar">總持股人數<span class="inq-sec-sub">(${{P.latestTdcc}}・${{P.chgUnit}})</span></div>` +
+    `<div class="inq-row"><span class="inq-lbl">總持股人數</span><span class="inq-val ${{cClsOf(r.tnChg)}}">${{fInt(r.tn)}} 人${{dBadge(r.tnChg,0,"")}}</span></div>`;
 }}
 
 const chart = echarts.init(document.getElementById("main-chart"), null, {{ renderer:"canvas" }});
 const series = [
   {{
-    name:"K線", type:"candlestick", xAxisIndex:0, yAxisIndex:0, data:ohlc,
+    id:"s-kline", name:"K線", type:"candlestick", xAxisIndex:0, yAxisIndex:0, data:ohlc,
     itemStyle:{{ color:"#FF3B30", color0:"#00E676", borderColor:"#FF3B30", borderColor0:"#00E676" }},
     markPoint:{{
       symbol:"none",
@@ -684,18 +733,18 @@ const series = [
     name:"SMA"+s.period, type:"line", xAxisIndex:0, yAxisIndex:0,
     data:records.map(r=>r.smas[s.period]), showSymbol:false, lineStyle:{{ color:s.color, width:1.15 }}
   }})),
-  {{ name:"成交量", type:"bar", xAxisIndex:1, yAxisIndex:1, data:P.volBars, barMaxWidth:8 }},
+  {{ id:"s-vol", name:"成交量", type:"bar", xAxisIndex:1, yAxisIndex:1, data:P.volBars, barMaxWidth:8 }},
   {{ name:"MA5", type:"line", xAxisIndex:1, yAxisIndex:1, data:records.map(r=>r.vma5), showSymbol:false, lineStyle:{{ color:"#FFD54F", width:1.1 }} }},
   {{ name:"MA10", type:"line", xAxisIndex:1, yAxisIndex:1, data:records.map(r=>r.vma10), showSymbol:false, lineStyle:{{ color:"#4FC3F7", width:1.1 }} }},
-  {{ name:"大戶持股%", type:"bar", xAxisIndex:2, yAxisIndex:2, data:P.bigBars, barCategoryGap:"16%" }},
-  {{ name:"散戶持股%", type:"bar", xAxisIndex:3, yAxisIndex:3, data:P.retailBars, barCategoryGap:"16%" }},
-  {{ name:"總持股人數", type:"bar", xAxisIndex:4, yAxisIndex:4, data:P.totalBars, barCategoryGap:"16%" }}
+  {{ id:"s-big", name:"大戶持股%", type:"bar", xAxisIndex:2, yAxisIndex:2, data:P.bigBars, barCategoryGap:"16%" }},
+  {{ id:"s-retail", name:"散戶持股%", type:"bar", xAxisIndex:3, yAxisIndex:3, data:P.retailBars, barCategoryGap:"16%" }},
+  {{ id:"s-total", name:"總持股人數", type:"bar", xAxisIndex:4, yAxisIndex:4, data:P.totalBars, barCategoryGap:"16%" }}
 ];
 
 chart.setOption({{
   backgroundColor:"#000", animation:false,
-  axisPointer:{{ link:[{{ xAxisIndex:"all" }}], lineStyle:{{ color:"#9AA0A6", width:1, type:"dashed" }}, crossStyle:{{ color:"#9AA0A6", width:1, type:"dashed" }} }},
-  tooltip:{{ trigger:"axis", axisPointer:{{ type:"cross" }}, backgroundColor:"transparent", borderWidth:0, extraCssText:"display:none !important;", formatter:()=>"" }},
+  axisPointer:{{ show:false, link:[{{ xAxisIndex:"all" }}], lineStyle:{{ color:"#9AA0A6", width:1, type:"dashed" }}, crossStyle:{{ color:"#9AA0A6", width:1, type:"dashed" }} }},
+  tooltip:{{ show:false, trigger:"axis", axisPointer:{{ type:"cross" }}, backgroundColor:"transparent", borderWidth:0, extraCssText:"display:none !important;", formatter:()=>"" }},
   grid:[
     {{ left:8, right:68, top:14, height:280 }},
     {{ left:8, right:68, top:332, height:118 }},
@@ -725,32 +774,165 @@ chart.setOption({{
   series
 }});
 
-if (records.length>0) updatePanels(records.length-1);
-chart.on("updateAxisPointer", e => {{
-  if (e.axesInfo && e.axesInfo.length>0 && typeof e.axesInfo[0].value==="number") updatePanels(e.axesInfo[0].value);
-}});
-window.addEventListener("resize", () => chart.resize());
+let lockMode = true;
+let lockedIdx = Math.max(0, records.length - 1);
+let lockedPrice = records.length > 0 ? records[lockedIdx].close : null;
 
-const inqBox = document.getElementById("inquiry-box"), tBtn = document.getElementById("toggle-inq-btn");
-const setVis = v => {{ inqBox.style.display = v?"block":"none"; tBtn.textContent = v?"隱藏 查價視窗":"開啟 查價視窗"; }};
-tBtn.addEventListener("click", () => setVis(inqBox.style.display==="none"));
-document.getElementById("inq-close-btn").addEventListener("click", () => setVis(false));
-let drag=false, ox=0, oy=0;
-document.getElementById("inq-drag-handle").addEventListener("mousedown", e => {{ drag=true; ox=e.clientX-inqBox.offsetLeft; oy=e.clientY-inqBox.offsetTop; }});
-document.addEventListener("mousemove", e => {{
-  if (!drag) return;
-  const p = inqBox.parentElement;
-  inqBox.style.left = Math.max(0, Math.min(e.clientX-ox, p.clientWidth-inqBox.offsetWidth)) + "px";
-  inqBox.style.top = Math.max(0, Math.min(e.clientY-oy, p.clientHeight-inqBox.offsetHeight)) + "px";
+function applyLockLines(idx, priceVal) {{
+  if (!records.length || idx < 0 || idx >= records.length) return;
+  const dStr = dates[idx];
+  const vLine = {{
+    xAxis: dStr,
+    lineStyle: {{ color:"#00E5FF", type:"solid", width:1.25 }},
+    label: {{ show:false }}
+  }};
+  const vLineBottom = {{
+    xAxis: dStr,
+    lineStyle: {{ color:"#00E5FF", type:"solid", width:1.25 }},
+    label: {{
+      show: true, position: "start", distance: 4,
+      formatter: () => dStr,
+      backgroundColor: "#006978", color: "#FFFFFF",
+      fontWeight: "bold", fontSize: 11.5, padding: [2, 6], borderRadius: 2
+    }}
+  }};
+  const kData = [vLine];
+  if (priceVal !== null && priceVal !== undefined && !Number.isNaN(priceVal)) {{
+    kData.push({{
+      yAxis: priceVal,
+      lineStyle: {{ color:"#00E5FF", type:"solid", width:1, opacity:0.75 }},
+      label: {{
+        show: true, position: "end",
+        formatter: () => Number(priceVal).toFixed(2),
+        backgroundColor: "#006978", color: "#FFFFFF",
+        fontWeight: "bold", fontSize: 11, padding: [2, 5], borderRadius: 2
+      }}
+    }});
+  }}
+  const mlBase = {{ silent:true, symbol:["none","none"], animation:false, z:12 }};
+  chart.setOption({{
+    series: [
+      {{ id:"s-kline", markLine:{{ ...mlBase, data:kData }} }},
+      {{ id:"s-vol", markLine:{{ ...mlBase, data:[vLine] }} }},
+      {{ id:"s-big", markLine:{{ ...mlBase, data:[vLine] }} }},
+      {{ id:"s-retail", markLine:{{ ...mlBase, data:[vLine] }} }},
+      {{ id:"s-total", markLine:{{ ...mlBase, data:[vLineBottom] }} }}
+    ]
+  }});
+}}
+
+function clearLockLines() {{
+  const empty = {{ silent:true, symbol:["none","none"], animation:false, data:[] }};
+  chart.setOption({{
+    series: [
+      {{ id:"s-kline", markLine:empty }},
+      {{ id:"s-vol", markLine:empty }},
+      {{ id:"s-big", markLine:empty }},
+      {{ id:"s-retail", markLine:empty }},
+      {{ id:"s-total", markLine:empty }}
+    ]
+  }});
+}}
+
+const modeBtn = document.getElementById("toggle-lock-btn");
+const wrapperEl = document.getElementById("chart-wrapper");
+
+function setLockMode(isLock) {{
+  lockMode = isLock;
+  modeBtn.textContent = isLock ? "模式：XQ點擊鎖定" : "模式：滑鼠跟隨";
+  modeBtn.classList.toggle("active-lock", isLock);
+  chart.setOption({{
+    tooltip: {{ show: !isLock }},
+    axisPointer: {{ show: !isLock }}
+  }});
+  if (isLock) {{
+    applyLockLines(lockedIdx, lockedPrice);
+    updatePanels(lockedIdx, lockedPrice);
+  }} else {{
+    clearLockLines();
+  }}
+}}
+
+modeBtn.addEventListener("click", () => setLockMode(!lockMode));
+
+if (records.length > 0) {{
+  applyLockLines(lockedIdx, lockedPrice);
+  updatePanels(lockedIdx, lockedPrice);
+}}
+
+chart.on("updateAxisPointer", e => {{
+  if (lockMode) return;
+  if (e.axesInfo && e.axesInfo.length > 0 && typeof e.axesInfo[0].value === "number") {{
+    lockedIdx = e.axesInfo[0].value;
+    lockedPrice = records[lockedIdx].close;
+    updatePanels(lockedIdx, lockedPrice);
+  }}
 }});
-document.addEventListener("mouseup", () => {{ drag=false; }});
+
+let downPos = null;
+const zr = chart.getZr();
+zr.on("mousedown", e => {{ downPos = [e.offsetX, e.offsetY]; }});
+zr.on("mouseup", e => {{
+  if (!downPos) return;
+  const dist = Math.hypot(e.offsetX - downPos[0], e.offsetY - downPos[1]);
+  downPos = null;
+  if (dist > 6) return;
+
+  const pt = [e.offsetX, e.offsetY];
+  let hitGrid = -1;
+  for (let g = 0; g < 5; g++) {{
+    if (chart.containPixel({{ gridIndex: g }}, pt)) {{ hitGrid = g; break; }}
+  }}
+  if (hitGrid === -1) return;
+
+  const coord = chart.convertFromPixel({{ gridIndex: hitGrid }}, pt);
+  if (!coord || Number.isNaN(coord[0])) return;
+  const idx = Math.max(0, Math.min(records.length - 1, Math.round(coord[0])));
+  lockedIdx = idx;
+  lockedPrice = (hitGrid === 0 && !Number.isNaN(coord[1])) ? Number(coord[1]) : records[idx].close;
+
+  if (!lockMode) {{
+    setLockMode(true);
+  }} else {{
+    applyLockLines(lockedIdx, lockedPrice);
+    updatePanels(lockedIdx, lockedPrice);
+  }}
+  wrapperEl.focus();
+}});
+
+wrapperEl.addEventListener("keydown", e => {{
+  if (!records.length) return;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {{
+    e.preventDefault();
+    const step = e.key === "ArrowLeft" ? -1 : 1;
+    lockedIdx = Math.max(0, Math.min(records.length - 1, lockedIdx + step));
+    lockedPrice = records[lockedIdx].close;
+    if (!lockMode) {{
+      setLockMode(true);
+    }} else {{
+      applyLockLines(lockedIdx, lockedPrice);
+      updatePanels(lockedIdx, lockedPrice);
+    }}
+  }}
+}});
+
+const inqPanel = document.getElementById("inquiry-panel");
+const tBtn = document.getElementById("toggle-inq-btn");
+tBtn.addEventListener("click", () => {{
+  const hidden = inqPanel.style.display === "none";
+  inqPanel.style.display = hidden ? "flex" : "none";
+  tBtn.textContent = hidden ? "隱藏 查價欄" : "開啟 查價欄";
+  chart.resize();
+}});
+
+window.addEventListener("resize", () => chart.resize());
 </script></body></html>"""
     components.html(html_code, height=1052, scrolling=False)
 
 
 def _on_app6_freq_change() -> None:
     fl = st.session_state.get("app6_freq_mode", "還原日線")
-    preset = "近 6 個月" if fl == "還原日線" else "近 2 年"
+    preset = "近 6 個月" if fl == "還原日線" else ("近 2 年" if fl == "還原週線" else "近 5 年")
     st.session_state["app6_range_preset"] = preset
     st.session_state["_persist_app6_range_preset"] = preset
 
@@ -763,7 +945,6 @@ def render_page(*args, **kwargs) -> None:
     except Exception:
         default_token = ""
 
-    # 防止切換功能分頁後輸入值被清除
     if "app6_stock_input" not in st.session_state or not str(st.session_state.get("app6_stock_input", "")).strip():
         st.session_state["app6_stock_input"] = (
             st.session_state.get("_persist_app6_stock_id")
@@ -811,7 +992,14 @@ def render_page(*args, **kwargs) -> None:
         today = date.today()
         preset = st.selectbox("統計區間", RANGE_PRESETS, key="app6_range_preset")
         st.session_state["_persist_app6_range_preset"] = preset
-        days_map = {"近 3 個月": 90, "近 6 個月": 180, "近 1 年": 365, "近 2 年": 730, "近 3 年": 1095}
+        days_map = {
+            "近 3 個月": 90,
+            "近 6 個月": 180,
+            "近 1 年": 365,
+            "近 2 年": 730,
+            "近 3 年": 1095,
+            "近 5 年": 1825,
+        }
         if preset in days_map:
             start_date, end_date = today - timedelta(days=days_map[preset]), today
         else:
@@ -844,7 +1032,7 @@ def render_page(*args, **kwargs) -> None:
             key="app6_finmind_token",
         )
         st.markdown(
-            '<div class="sum-hint">柱狀配色對齊 XQ：紅柱 = 較上週增加、綠柱 = 較上週減少</div>',
+            '<div class="sum-hint">柱狀配色對齊 XQ：紅柱 = 較上期增加、綠柱 = 較上期減少（日／週線比上週、月線比上月）</div>',
             unsafe_allow_html=True,
         )
 
@@ -897,6 +1085,7 @@ def render_page(*args, **kwargs) -> None:
         merged=merged,
         big_label=big_label,
         retail_label=retail_label,
+        chg_unit="月增減" if freq_code == "M" else "週增減",
     )
 
     if used_fallback:
