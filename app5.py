@@ -198,8 +198,20 @@ def _plan_dynamic_fetch(
     use_month: bool,
     month_n: int,
     month_op: str,
+    use_sum_day: bool,
+    sum_day_n: int,
+    sum_day_side: str,
+    sum_day_min: int,
+    use_sum_week: bool,
+    sum_week_n: int,
+    sum_week_side: str,
+    sum_week_min: int,
+    use_sum_month: bool,
+    sum_month_n: int,
+    sum_month_side: str,
+    sum_month_min: int,
 ) -> tuple[date, tuple[int, ...], str, list[str]]:
-    """依勾選週期動態計算最小必要抓取起日、zgb0 榜單天期與主圖 K 棒預覽文字。"""
+    """依勾選週期（含原累計突破與新增合計邏輯）動態計算最小必要抓取起日、zgb0 榜單天期與預覽文字。"""
     today = date.today()
     starts: list[date] = []
     zgb_set: set[int] = set()
@@ -211,6 +223,16 @@ def _plan_dynamic_fetch(
     cal_weeks = sorted({_calendar_week_sun(d) for d in dt_list})
     cal_months = sorted({(d.year, d.month) for d in dt_list})
 
+    first_day_of_week = (
+        len(dt_list) >= 2
+        and _calendar_week_sun(dt_list[-1]) != _calendar_week_sun(dt_list[-2])
+    )
+    first_day_of_month = (
+        len(dt_list) >= 2
+        and (dt_list[-1].year, dt_list[-1].month) != (dt_list[-2].year, dt_list[-2].month)
+    )
+
+    # ---------- 原條件：累計買賣超突破／跌破 ----------
     if use_day:
         need_bars = day_n + 2  # 多留 1 日防盤前最新日分點尚未公告
         if len(d_kdates) >= need_bars:
@@ -230,10 +252,6 @@ def _plan_dynamic_fetch(
             preview_parts.append(f"日K：{d_kdates[-1]} 累計{day_op} {_fmt_kdate_list(prev_ks)}")
 
     if use_week:
-        first_day_of_week = (
-            len(dt_list) >= 2
-            and _calendar_week_sun(dt_list[-1]) != _calendar_week_sun(dt_list[-2])
-        )
         need_weeks = week_n + (2 if first_day_of_week else 1)
         if len(cal_weeks) >= need_weeks:
             w_start = cal_weeks[-need_weeks]
@@ -253,10 +271,6 @@ def _plan_dynamic_fetch(
             preview_parts.append(f"週K：{w_kdates[-1]} 累計{week_op} {_fmt_kdate_list(prev_ks)}")
 
     if use_month:
-        first_day_of_month = (
-            len(dt_list) >= 2
-            and (dt_list[-1].year, dt_list[-1].month) != (dt_list[-2].year, dt_list[-2].month)
-        )
         need_months = month_n + (2 if first_day_of_month else 1)
         if len(cal_months) >= need_months:
             y0, m0 = cal_months[-need_months]
@@ -273,6 +287,66 @@ def _plan_dynamic_fetch(
         if len(m_kdates) >= month_n + 1:
             prev_ks = m_kdates[-(month_n + 1) : -1]
             preview_parts.append(f"月K：{m_kdates[-1]} 累計{month_op} {_fmt_kdate_list(prev_ks)}")
+
+    # ---------- 新增條件：區間合計買賣超 ----------
+    if use_sum_day:
+        need_bars = sum_day_n + 2
+        if len(d_kdates) >= need_bars:
+            sd_start = pd.Timestamp(d_kdates[-need_bars]).date()
+        else:
+            sd_start = today - timedelta(days=sum_day_n * 2 + 7)
+        starts.append(sd_start)
+        if sum_day_n == 1:
+            zgb_set.update((1,))
+        elif sum_day_n <= 5:
+            zgb_set.update((1, 5))
+        elif sum_day_n <= 10:
+            zgb_set.update((1, 5, 10))
+        elif sum_day_n <= 20:
+            zgb_set.update((1, 5, 10, 20))
+        else:
+            zgb_set.update((1, 5, 20, 60))
+        desc_parts.append(f"近{sum_day_n}日合計{sum_day_side}>{sum_day_min}")
+        if len(d_kdates) >= sum_day_n:
+            sum_ks = d_kdates[-sum_day_n:]
+            preview_parts.append(f"日合計({_fmt_kdate_list(sum_ks)}) {sum_day_side}>{sum_day_min}張")
+
+    if use_sum_week:
+        need_weeks = sum_week_n + 1
+        if len(cal_weeks) >= need_weeks:
+            sw_start = cal_weeks[-need_weeks]
+        else:
+            sw_start = _calendar_week_sun(today) - timedelta(weeks=need_weeks)
+        starts.append(sw_start)
+        if sum_week_n == 1:
+            zgb_set.update((1, 5))
+        elif sum_week_n <= 4:
+            zgb_set.update((1, 5, 20))
+        else:
+            zgb_set.update((1, 5, 20, 60))
+        desc_parts.append(f"近{sum_week_n}週合計{sum_week_side}>{sum_week_min}")
+        if len(w_kdates) >= sum_week_n:
+            sum_ks = w_kdates[-sum_week_n:]
+            preview_parts.append(f"週合計({_fmt_kdate_list(sum_ks)}) {sum_week_side}>{sum_week_min}張")
+
+    if use_sum_month:
+        need_months = sum_month_n + 1
+        if len(cal_months) >= need_months:
+            y0, m0 = cal_months[-need_months]
+            sm_start = date(y0, m0, 1)
+        else:
+            sm_start = _first_day_months_ago(today, need_months)
+        starts.append(sm_start)
+        if sum_month_n == 1:
+            zgb_set.update((1, 5, 20))
+        else:
+            zgb_set.update((1, 5, 20, 60))
+        desc_parts.append(f"近{sum_month_n}月合計{sum_month_side}>{sum_month_min}")
+        if len(m_kdates) >= sum_month_n:
+            sum_ks = m_kdates[-sum_month_n:]
+            preview_parts.append(
+                f"月合計({_fmt_kdate_list([k[:7] for k in sum_ks])}) {sum_month_side}>{sum_month_min}張"
+            )
 
     fetch_start = min(starts) if starts else (today - timedelta(days=7))
     zgb_days = tuple(sorted(zgb_set)) if zgb_set else (1,)
@@ -495,12 +569,12 @@ def _evaluate_cum_breakout(
 ) -> tuple[bool, int | None, int | None]:
     """
     以副圖 4「累計買賣超（黃線）」偵測突破／跌破：
-      - 取最近 (n + 1) 根 K 棒計算累計序列 win_cum：
+    - 取最近 (n + 1) 根 K 棒計算累計序列 win_cum：
         win_cum.iloc[0]  = 開始統計期（前第 n 根 K 棒）的累計買賣超
         win_cum.iloc[-1] = 當期（最新 K 棒）的累計買賣超
-      - 大於：最新 K 棒累計買賣超 > 前 n 根 K 棒每一根的累計買賣超
-      - 小於：最新 K 棒累計買賣超 < 前 n 根 K 棒每一根的累計買賣超
-      - period_delta = cur_cum - start_cum（當期與開始統計期的累計增減張數）
+    - 大於：最新 K 棒累計買賣超 > 前 n 根 K 棒每一根的累計買賣超
+    - 小於：最新 K 棒累計買賣超 < 前 n 根 K 棒每一根的累計買賣超
+    - period_delta = cur_cum - start_cum（當期與開始統計期的累計增減張數）
     回傳: (是否符合, 當期買賣超張數, 近n期增減張數)
     """
     if len(net_series) < n + 1:
@@ -523,6 +597,29 @@ def _evaluate_cum_breakout(
     return ok, cur_net, period_delta
 
 
+def _evaluate_period_sum(
+    net_series: pd.Series,
+    n: int,
+    side: str,
+    min_lots: int,
+) -> tuple[bool, int | None]:
+    """
+    新增邏輯：以副圖 4（三大分點合計）統計最近 n 根 K 棒的合計買賣超：
+    - 買超：合計淨張數 > min_lots（預設 0 即買超 > 0）
+    - 賣超：合計淨張數 < -min_lots（預設 0 即賣超 > 0，數值為負）
+    回傳: (是否符合, 近n期合計買賣超張數)
+    """
+    if len(net_series) < n:
+        return False, None
+
+    period_sum = int(net_series.iloc[-n:].sum())
+    if side == "買超":
+        ok = period_sum > min_lots
+    else:
+        ok = period_sum < -min_lots
+    return ok, period_sum
+
+
 def _jump_to_chart_cb(stock_id: str, brokers: list[dict], target_freq_label: str) -> None:
     st.session_state["chart_stock_id"] = stock_id
     st.session_state["chart_freq_label"] = target_freq_label
@@ -542,7 +639,7 @@ def _parse_custom_stocks(raw_text: str) -> list[str]:
 
 def render_page(load_brokers_fn) -> None:
     _inject_app5_dark_css()
-    st.markdown("### 三大週期分點選股（日／週／月・副圖四累計買賣超偵測）")
+    st.markdown("### 三大週期分點選股（日／週／月・副圖四累計突破 ＋ 區間合計買賣超）")
 
     all_firms, branches_by_firm = load_brokers_fn()
     directory = common.fetch_tw_stock_directory()
@@ -556,7 +653,7 @@ def render_page(load_brokers_fn) -> None:
         b3_sel = _render_app5_broker_selector(3, all_firms, branches_by_firm, "1650")
         brokers = [b1_sel, b2_sel, b3_sel]
         st.markdown(
-            '<div class="sum-hint">偵測依據：【副圖 1 + 副圖 2 + 副圖 3】累計買賣超折線（第四副圖黃線）</div>',
+            '<div class="sum-hint">偵測依據：【副圖 1 + 副圖 2 + 副圖 3】合計買賣超與累計折線（第四副圖）</div>',
             unsafe_allow_html=True,
         )
 
@@ -596,20 +693,20 @@ def render_page(load_brokers_fn) -> None:
             st.session_state.pop("app5_scan_cache", None)
             st.rerun()
 
-    # ================= 主畫面：三大週期條件面板 =================
+    # ================= 主畫面：邏輯 1（原累計買賣超突破／跌破） =================
     st.caption(
         f"目前第四副圖組合：**{b1_sel['name']} ({b1_sel['display_code']})** ＋ "
         f"**{b2_sel['name']} ({b2_sel['display_code']})** ＋ "
-        f"**{b3_sel['name']} ({b3_sel['display_code']})** ｜ "
-        f"偵測方式：**最新 K 棒累計買賣超 >（或 <）前 N 根 K 棒每一根累計買賣超**"
+        f"**{b3_sel['name']} ({b3_sel['display_code']})**"
     )
 
+    st.markdown("**條件一（原邏輯）：累計買賣超黃線突破／跌破前 N 根 K 棒**")
     c_day, c_week, c_month = st.columns(3)
 
     with c_day:
         with st.container(border=True):
             use_day = st.checkbox("套用日（日 K 累計買賣超）", value=True, key="app5_use_day")
-            d_col1, d_col2 = st.columns(2)
+            d_col1, d_col2 = st.columns([0.9, 1.15])
             with d_col1:
                 day_op = st.radio("日條件", ["大於", "小於"], horizontal=True, key="app5_day_op", disabled=not use_day)
             with d_col2:
@@ -625,7 +722,7 @@ def render_page(load_brokers_fn) -> None:
     with c_week:
         with st.container(border=True):
             use_week = st.checkbox("套用週（自然月曆週 K 累計買賣超）", value=False, key="app5_use_week")
-            w_col1, w_col2 = st.columns(2)
+            w_col1, w_col2 = st.columns([0.9, 1.15])
             with w_col1:
                 week_op = st.radio("週條件", ["大於", "小於"], horizontal=True, key="app5_week_op", disabled=not use_week)
             with w_col2:
@@ -641,7 +738,7 @@ def render_page(load_brokers_fn) -> None:
     with c_month:
         with st.container(border=True):
             use_month = st.checkbox("套用月（自然月曆月 K 累計買賣超）", value=False, key="app5_use_month")
-            m_col1, m_col2 = st.columns(2)
+            m_col1, m_col2 = st.columns([0.9, 1.15])
             with m_col1:
                 month_op = st.radio("月條件", ["大於", "小於"], horizontal=True, key="app5_month_op", disabled=not use_month)
             with m_col2:
@@ -653,6 +750,103 @@ def render_page(load_brokers_fn) -> None:
                     key="app5_month_n",
                     disabled=not use_month,
                 )
+
+    # ================= 主畫面：邏輯 2（新增：區間合計買超／賣超） =================
+    st.markdown("**條件二（新增合計邏輯）：近 N 日／週／月合計買超或賣超（可單獨勾選或與條件一併用）**")
+    cs_day, cs_week, cs_month = st.columns(3)
+
+    with cs_day:
+        with st.container(border=True):
+            use_sum_day = st.checkbox("套用日合計（近 N 日合計）", value=False, key="app5_use_sum_day")
+            sd_col1, sd_col2 = st.columns([0.9, 1.15])
+            with sd_col1:
+                sum_day_side = st.radio(
+                    "日合計方向",
+                    ["買超", "賣超"],
+                    horizontal=True,
+                    key="app5_sum_day_side",
+                    disabled=not use_sum_day,
+                )
+            with sd_col2:
+                sum_day_n = st.selectbox(
+                    "統計日數",
+                    list(range(1, 21)) + [30, 40, 60],
+                    index=0,
+                    format_func=lambda x: f"近 {x} 日",
+                    key="app5_sum_day_n",
+                    disabled=not use_sum_day,
+                )
+            sum_day_min = st.number_input(
+                "日合計大於(張)",
+                min_value=0,
+                max_value=1000000,
+                value=0,
+                step=10,
+                key="app5_sum_day_min",
+                disabled=not use_sum_day,
+            )
+
+    with cs_week:
+        with st.container(border=True):
+            use_sum_week = st.checkbox("套用週合計（近 N 週合計）", value=False, key="app5_use_sum_week")
+            sw_col1, sw_col2 = st.columns([0.9, 1.15])
+            with sw_col1:
+                sum_week_side = st.radio(
+                    "週合計方向",
+                    ["買超", "賣超"],
+                    horizontal=True,
+                    key="app5_sum_week_side",
+                    disabled=not use_sum_week,
+                )
+            with sw_col2:
+                sum_week_n = st.selectbox(
+                    "統計週數",
+                    list(range(1, 13)),
+                    index=0,
+                    format_func=lambda x: f"近 {x} 週",
+                    key="app5_sum_week_n",
+                    disabled=not use_sum_week,
+                )
+            sum_week_min = st.number_input(
+                "週合計大於(張)",
+                min_value=0,
+                max_value=1000000,
+                value=0,
+                step=10,
+                key="app5_sum_week_min",
+                disabled=not use_sum_week,
+            )
+
+    with cs_month:
+        with st.container(border=True):
+            use_sum_month = st.checkbox("套用月合計（近 N 月合計）", value=False, key="app5_use_sum_month")
+            sm_col1, sm_col2 = st.columns([0.9, 1.15])
+            with sm_col1:
+                sum_month_side = st.radio(
+                    "月合計方向",
+                    ["買超", "賣超"],
+                    horizontal=True,
+                    key="app5_sum_month_side",
+                    disabled=not use_sum_month,
+                )
+            with sm_col2:
+                sum_month_n = st.selectbox(
+                    "統計月數",
+                    list(range(1, 13)),
+                    index=0,
+                    format_func=lambda x: f"近 {x} 月",
+                    key="app5_sum_month_n",
+                    disabled=not use_sum_month,
+                )
+            sum_month_min = st.number_input(
+                "月合計大於(張)",
+                min_value=0,
+                max_value=1000000,
+                value=0,
+                step=10,
+                key="app5_sum_month_min",
+                disabled=not use_sum_month,
+            )
 
     # 過濾參數列
     opt_c1, opt_c2, opt_c3 = st.columns([1.4, 1.4, 1.6])
@@ -667,7 +861,7 @@ def render_page(load_brokers_fn) -> None:
         )
     with opt_c2:
         min_abs_lots = st.number_input(
-            "當期買賣超最小張數(絕對值)",
+            "當期買賣超最小張數(條件一)",
             min_value=0,
             max_value=100000,
             value=10,
@@ -678,19 +872,41 @@ def render_page(load_brokers_fn) -> None:
         st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
         run_scan = st.button("開始執行選股掃描", type="primary", width="stretch", key="app5_run_btn")
 
-    if not (use_day or use_week or use_month):
+    has_any_cond = any((use_day, use_week, use_month, use_sum_day, use_sum_week, use_sum_month))
+    if not has_any_cond:
         st.markdown(
             '<div style="background:#291F0D;border:1px solid #8C6D1F;color:#FFE082;padding:10px 14px;border-radius:6px;font-size:14px;">'
-            "請至少勾選一個週期（套用日／套用週／套用月）。"
+            "請至少勾選一個條件（條件一：日／週／月累計突破，或條件二：日／週／月區間合計）。"
             "</div>",
             unsafe_allow_html=True,
         )
         return
 
     today = date.today()
-    cal_dates = _fetch_tw_trading_dates(_first_day_months_ago(today, 8), today)
+    cal_dates = _fetch_tw_trading_dates(_first_day_months_ago(today, 14), today)
     req_start_date, req_zgb_days, req_desc, preview_parts = _plan_dynamic_fetch(
-        cal_dates, use_day, day_n, day_op, use_week, week_n, week_op, use_month, month_n, month_op
+        cal_dates,
+        use_day,
+        day_n,
+        day_op,
+        use_week,
+        week_n,
+        week_op,
+        use_month,
+        month_n,
+        month_op,
+        use_sum_day,
+        sum_day_n,
+        sum_day_side,
+        int(sum_day_min),
+        use_sum_week,
+        sum_week_n,
+        sum_week_side,
+        int(sum_week_min),
+        use_sum_month,
+        sum_month_n,
+        sum_month_side,
+        int(sum_month_min),
     )
 
     broker_sig = tuple((b["bhid"], b["param_code"], b["display_code"]) for b in brokers)
@@ -699,7 +915,7 @@ def render_page(load_brokers_fn) -> None:
     # ================= 執行動態資料抓取 =================
     if run_scan:
         with st.status(
-            f"依主圖 K 棒條件【{req_desc}】動態抓取（區間 {req_start_date} ～ {today}）...",
+            f"依條件【{req_desc}】動態抓取（區間 {req_start_date} ～ {today}）...",
             expanded=True,
         ) as status:
             if not cal_dates:
@@ -842,7 +1058,7 @@ def render_page(load_brokers_fn) -> None:
         preview_txt = " ｜ ".join(preview_parts) if preview_parts else req_desc
         st.markdown(
             f'<div style="background:#131B29;border:1px solid #2B4570;color:#DCE7F9;padding:12px 14px;border-radius:6px;font-size:14px;">'
-            f'主圖 K 棒累計買賣超偵測預覽：<b>{html_lib.escape(preview_txt)}</b> ｜ 成交量 &gt; <b>{int(min_vol_lots)}</b> 張'
+            f'偵測預覽：<b>{html_lib.escape(preview_txt)}</b> ｜ 成交量 &gt; <b>{int(min_vol_lots)}</b> 張'
             f'（預計抓取區間 <span style="color:#FFD54F;">{req_start_date} ～ {today}</span>）。請點擊「<b>開始執行選股掃描</b>」。'
             f"</div>",
             unsafe_allow_html=True,
@@ -878,11 +1094,14 @@ def render_page(load_brokers_fn) -> None:
     cur_w_kdate = w_kdates[-1]
     cur_m_kdate = m_kdates[-1]
 
-    # 計算各週期「開始統計期 → 當期」欄位標籤
+    # 計算各週期欄位標籤與實際比對說明
     actual_cmp_parts = []
     day_delta_col = f"近{day_n}日增減"
     week_delta_col = f"近{week_n}週增減"
     month_delta_col = f"近{month_n}月增減"
+    sum_day_col = f"近{sum_day_n}日合計"
+    sum_week_col = f"近{sum_week_n}週合計"
+    sum_month_col = f"近{sum_month_n}月合計"
 
     if use_day and len(d_kdates) >= day_n + 1:
         prev_d_ks = d_kdates[-(day_n + 1) : -1]
@@ -896,6 +1115,33 @@ def render_page(load_brokers_fn) -> None:
         prev_m_ks = m_kdates[-(month_n + 1) : -1]
         month_delta_col = f"近{month_n}月增減({prev_m_ks[0][:7]}→{cur_m_kdate[:7]})"
         actual_cmp_parts.append(f"月K：{cur_m_kdate[:7]} 累計{month_op} {_fmt_kdate_list([k[:7] for k in prev_m_ks])}")
+
+    if use_sum_day and len(d_kdates) >= sum_day_n:
+        sum_d_ks = d_kdates[-sum_day_n:]
+        sum_day_col = (
+            f"近1日合計({sum_d_ks[0][5:]})"
+            if sum_day_n == 1
+            else f"近{sum_day_n}日合計({sum_d_ks[0][5:]}~{sum_d_ks[-1][5:]})"
+        )
+        actual_cmp_parts.append(f"日合計({_fmt_kdate_list(sum_d_ks)}) {sum_day_side}>{int(sum_day_min)}張")
+    if use_sum_week and len(w_kdates) >= sum_week_n:
+        sum_w_ks = w_kdates[-sum_week_n:]
+        sum_week_col = (
+            f"近1週合計({sum_w_ks[0][5:]})"
+            if sum_week_n == 1
+            else f"近{sum_week_n}週合計({sum_w_ks[0][5:]}~{sum_w_ks[-1][5:]})"
+        )
+        actual_cmp_parts.append(f"週合計({_fmt_kdate_list(sum_w_ks)}) {sum_week_side}>{int(sum_week_min)}張")
+    if use_sum_month and len(m_kdates) >= sum_month_n:
+        sum_m_ks = m_kdates[-sum_month_n:]
+        sum_month_col = (
+            f"近1月合計({sum_m_ks[0][:7]})"
+            if sum_month_n == 1
+            else f"近{sum_month_n}月合計({sum_m_ks[0][:7]}~{sum_m_ks[-1][:7]})"
+        )
+        actual_cmp_parts.append(
+            f"月合計({_fmt_kdate_list([k[:7] for k in sum_m_ks])}) {sum_month_side}>{int(sum_month_min)}張"
+        )
 
     rows = []
     for sid, payload in cache["stock_data"].items():
@@ -911,6 +1157,7 @@ def render_page(load_brokers_fn) -> None:
         w_net_series = df_tmp.groupby("wk", sort=False)["val"].sum().reset_index(drop=True)
         m_net_series = df_tmp.groupby("mo", sort=False)["val"].sum().reset_index(drop=True)
 
+        # 條件一（原累計突破）
         d_ok, d_cur_net, d_delta = (
             _evaluate_cum_breakout(d_net_series, day_n, day_op, int(min_abs_lots))
             if use_day
@@ -927,7 +1174,24 @@ def render_page(load_brokers_fn) -> None:
             else (True, None, None)
         )
 
-        if not (d_ok and w_ok and m_ok):
+        # 條件二（新增區間合計）
+        sd_ok, sd_sum = (
+            _evaluate_period_sum(d_net_series, sum_day_n, sum_day_side, int(sum_day_min))
+            if use_sum_day
+            else (True, None)
+        )
+        sw_ok, sw_sum = (
+            _evaluate_period_sum(w_net_series, sum_week_n, sum_week_side, int(sum_week_min))
+            if use_sum_week
+            else (True, None)
+        )
+        sm_ok, sm_sum = (
+            _evaluate_period_sum(m_net_series, sum_month_n, sum_month_side, int(sum_month_min))
+            if use_sum_month
+            else (True, None)
+        )
+
+        if not (d_ok and w_ok and m_ok and sd_ok and sw_ok and sm_ok):
             continue
 
         info = directory.get(sid, {})
@@ -952,6 +1216,13 @@ def render_page(load_brokers_fn) -> None:
             row[f"當月買賣超({cur_m_kdate[:7]})"] = m_cur_net
             row[month_delta_col] = m_delta
 
+        if use_sum_day:
+            row[sum_day_col] = sd_sum
+        if use_sum_week:
+            row[sum_week_col] = sw_sum
+        if use_sum_month:
+            row[sum_month_col] = sm_sum
+
         row[f"{cache['brokers'][0]['name']}(日)"] = b1_latest
         row[f"{cache['brokers'][1]['name']}(日)"] = b2_latest
         row[f"{cache['brokers'][2]['name']}(日)"] = b3_latest
@@ -964,6 +1235,12 @@ def render_page(load_brokers_fn) -> None:
         cond_tags.append(f"週K累計：{week_op}近 {week_n} 週")
     if use_month:
         cond_tags.append(f"月K累計：{month_op}近 {month_n} 月")
+    if use_sum_day:
+        cond_tags.append(f"近 {sum_day_n} 日合計：{sum_day_side} > {int(sum_day_min)} 張")
+    if use_sum_week:
+        cond_tags.append(f"近 {sum_week_n} 週合計：{sum_week_side} > {int(sum_week_min)} 張")
+    if use_sum_month:
+        cond_tags.append(f"近 {sum_month_n} 月合計：{sum_month_side} > {int(sum_month_min)} 張")
     if int(min_vol_lots) > 0:
         cond_tags.append(f"成交量 > {int(min_vol_lots)} 張")
 
@@ -971,7 +1248,7 @@ def render_page(load_brokers_fn) -> None:
     cmp_text = html_lib.escape(" ｜ ".join(actual_cmp_parts) if actual_cmp_parts else "--")
     st.markdown(
         f'<div style="color:#E8EAED;font-size:14px;margin:4px 0 8px 0;">'
-        f'<b>實際偵測 K 棒：</b><span style="background:#1B2230;border:1px solid #364154;color:#90CAF9;padding:2px 7px;border-radius:4px;">{cmp_text}</span>'
+        f'<b>實際偵測區間：</b><span style="background:#1B2230;border:1px solid #364154;color:#90CAF9;padding:2px 7px;border-radius:4px;">{cmp_text}</span>'
         f' ｜ <b>最後結果：</b><span style="background:#1B2230;border:1px solid #364154;color:#FFD54F;font-weight:700;padding:2px 7px;border-radius:4px;">{len(rows)} 檔</span>'
         f' ／ <b>已掃描：</b><span style="background:#1B2230;border:1px solid #364154;color:#CFD8DC;padding:2px 7px;border-radius:4px;">{len(cache["stock_data"])} 檔</span>'
         f' <span style="color:#9AA0A6;font-size:12.5px;">（{html_lib.escape(cache["scanned_at"])}）</span>'
@@ -999,9 +1276,21 @@ def render_page(load_brokers_fn) -> None:
         sort_col = week_delta_col
         asc = week_op == "小於"
         jump_freq_label = "還原週線"
-    else:
+    elif use_month:
         sort_col = month_delta_col
         asc = month_op == "小於"
+        jump_freq_label = "還原月線"
+    elif use_sum_day:
+        sort_col = sum_day_col
+        asc = sum_day_side == "賣超"
+        jump_freq_label = "還原日線"
+    elif use_sum_week:
+        sort_col = sum_week_col
+        asc = sum_week_side == "賣超"
+        jump_freq_label = "還原週線"
+    else:
+        sort_col = sum_month_col
+        asc = sum_month_side == "賣超"
         jump_freq_label = "還原月線"
 
     res_df = res_df.sort_values(sort_col, ascending=asc).reset_index(drop=True)
@@ -1034,7 +1323,7 @@ def render_page(load_brokers_fn) -> None:
         st.download_button(
             "下載 CSV",
             data=csv_bytes,
-            file_name=f"三大週期累計買賣超選股_{latest_date_str.replace('/', '')}.csv",
+            file_name=f"三大週期分點選股_{latest_date_str.replace('/', '')}.csv",
             mime="text/csv",
             width="stretch",
             key="app5_dl_csv",
