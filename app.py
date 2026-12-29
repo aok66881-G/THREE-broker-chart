@@ -24,6 +24,24 @@ import common
 
 common.apply_dark_theme()
 
+# 修正深色主題下系統提示框(st.warning / st.error / st.info)反白難辨識的問題
+st.markdown(
+    """
+    <style>
+    [data-testid="stAlert"] {
+        background-color: #131B29 !important;
+        color: #E8EAED !important;
+        border: 1px solid #354764 !important;
+    }
+    [data-testid="stAlert"] p,
+    [data-testid="stAlert"] span {
+        color: #E8EAED !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 FALLBACK_FIRMS = [
     ("1470", "台灣摩根士丹利"), ("1480", "美商高盛"), ("1650", "新加坡商瑞銀"), ("8440", "摩根大通"),
     ("1440", "美林"), ("1590", "花旗環球"), ("8960", "香港上海匯豐"), ("9800", "元大"),
@@ -159,12 +177,20 @@ def load_full_broker_directory() -> tuple[list[dict], dict[str, list[dict]]]:
                 tf = code_up[:2] + "00"
             else:
                 pfx = bname.split("-")[0].replace("臺", "台").strip()
-                tf = firm_name_to_code.get(pfx) or next((fc for fn, fc in firm_name_to_code.items() if len(fn) >= 2 and (pfx.startswith(fn) or fn.startswith(pfx))), None)
+                tf = firm_name_to_code.get(pfx) or next(
+                    (fc for fn, fc in firm_name_to_code.items() if len(fn) >= 2 and (pfx.startswith(fn) or fn.startswith(pfx))),
+                    None,
+                )
         if not tf or tf not in branches_by_firm:
             return
         ftitle = firms_by_code[tf]["name"]
         disp_name = bname
-        if code_up != tf and "-" not in disp_name and disp_name.replace("臺", "台").startswith(ftitle.replace("臺", "台")) and len(disp_name) > len(ftitle):
+        if (
+            code_up != tf
+            and "-" not in disp_name
+            and disp_name.replace("臺", "台").startswith(ftitle.replace("臺", "台"))
+            and len(disp_name) > len(ftitle)
+        ):
             disp_name = f"{ftitle}-{disp_name[len(ftitle):].lstrip('-')}"
         branches_by_firm[tf][code_up] = {"display_code": code_up, "param_code": param_code, "name": disp_name}
 
@@ -176,7 +202,10 @@ def load_full_broker_directory() -> tuple[list[dict], dict[str, list[dict]]]:
     for fb in fubon_branches:
         _assign(fb["display_code"], fb["param_code"], fb["name"], fb.get("firm_code", ""))
 
-    priority = ["1470", "1480", "1650", "8440", "1440", "1590", "8960", "9800", "9600", "9200", "9A00", "9100", "6160", "8840", "5920", "8880", "5850", "7000"]
+    priority = [
+        "1470", "1480", "1650", "8440", "1440", "1590", "8960", "9800", "9600",
+        "9200", "9A00", "9100", "6160", "8840", "5920", "8880", "5850", "7000",
+    ]
     pmap = {c: i for i, c in enumerate(priority)}
     firm_list = sorted(firms_by_code.values(), key=lambda x: (pmap.get(x["display_code"], 999), x["display_code"]))
     sorted_branches = {
@@ -200,7 +229,13 @@ def fetch_twse_month_rows(stock_id: str, target_date: date) -> tuple[list[dict],
             stock_name = m.group(1).strip()
         for row in data.get("data", []):
             d_str = common.parse_tw_date(row[0])
-            o, h, l, c, v = common.safe_float(row[3]), common.safe_float(row[4]), common.safe_float(row[5]), common.safe_float(row[6]), common.safe_float(row[1])
+            o, h, l, c, v = (
+                common.safe_float(row[3]),
+                common.safe_float(row[4]),
+                common.safe_float(row[5]),
+                common.safe_float(row[6]),
+                common.safe_float(row[1]),
+            )
             if d_str and None not in (o, h, l, c):
                 rows.append({"Date": pd.Timestamp(d_str), "Open": o, "High": h, "Low": l, "Close": c, "Volume": v or 0.0})
     except Exception:
@@ -221,14 +256,22 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date, freq: str 
     directory = common.fetch_tw_stock_directory()
     info = directory.get(stock_id, {})
     stock_name = info.get("name", "")
-    fetch_start = date(2000, 1, 1) if freq == "M" else (min(start_date - timedelta(days=2000), date(2010, 1, 1)) if freq == "W" else start_date - timedelta(days=420))
+    fetch_start = (
+        date(2000, 1, 1)
+        if freq == "M"
+        else (min(start_date - timedelta(days=2000), date(2010, 1, 1)) if freq == "W" else start_date - timedelta(days=420))
+    )
     fetch_end = end_date + timedelta(days=5)
     suffixes = (".TWO", ".TW") if info.get("market") == "TWO" else (".TW", ".TWO")
 
     df, used_suffix = pd.DataFrame(), ""
     for suffix in suffixes:
         try:
-            raw = yf.Ticker(f"{stock_id}{suffix}").history(start=fetch_start.strftime("%Y-%m-%d"), end=fetch_end.strftime("%Y-%m-%d"), auto_adjust=True)
+            raw = yf.Ticker(f"{stock_id}{suffix}").history(
+                start=fetch_start.strftime("%Y-%m-%d"),
+                end=fetch_end.strftime("%Y-%m-%d"),
+                auto_adjust=True,
+            )
             if not raw.empty:
                 df = raw.reset_index()
                 df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(None).dt.normalize()
@@ -246,7 +289,16 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date, freq: str 
         stock_name = stock_name or twse_name
         patch_rows.extend(twse_rows)
     if info.get("date_str") and None not in (info.get("open"), info.get("high"), info.get("low"), info.get("close")):
-        patch_rows.append({"Date": pd.Timestamp(info["date_str"]), "Open": info["open"], "High": info["high"], "Low": info["low"], "Close": info["close"], "Volume": info.get("volume") or 0.0})
+        patch_rows.append(
+            {
+                "Date": pd.Timestamp(info["date_str"]),
+                "Open": info["open"],
+                "High": info["high"],
+                "Low": info["low"],
+                "Close": info["close"],
+                "Volume": info.get("volume") or 0.0,
+            }
+        )
     if patch_rows:
         patch_df = pd.DataFrame(patch_rows)
         patch_df["Date"] = pd.to_datetime(patch_df["Date"]).dt.normalize()
@@ -257,7 +309,19 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date, freq: str 
     df = df.drop_duplicates(subset=["Date"], keep="last").sort_values("Date").reset_index(drop=True)
     df["period_key"] = compute_period_key(df["Date"], freq)
     if freq in ("W", "M"):
-        df = df.groupby("period_key", sort=False, as_index=False).agg(Date=("Date", "last"), Open=("Open", "first"), High=("High", "max"), Low=("Low", "min"), Close=("Close", "last"), Volume=("Volume", "sum")).sort_values("Date").reset_index(drop=True)
+        df = (
+            df.groupby("period_key", sort=False, as_index=False)
+            .agg(
+                Date=("Date", "last"),
+                Open=("Open", "first"),
+                High=("High", "max"),
+                Low=("Low", "min"),
+                Close=("Close", "last"),
+                Volume=("Volume", "sum"),
+            )
+            .sort_values("Date")
+            .reset_index(drop=True)
+        )
 
     df["PrevClose"] = df["Close"].shift(1)
     df["Change"] = df["Close"] - df["PrevClose"]
@@ -275,7 +339,10 @@ def fetch_price_data(stock_id: str, start_date: date, end_date: date, freq: str 
 
 
 def _fetch_broker_chunk(stock_id: str, bhid: str, branch_param: str, start_d: date, end_d: date) -> tuple[list[dict], str]:
-    url = f"https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco0/zco0.djhtm?A={stock_id}&BHID={bhid}&b={branch_param}&C=1&D={start_d.strftime('%Y-%m-%d')}&E={end_d.strftime('%Y-%m-%d')}&ver=V3"
+    url = (
+        f"https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco/zco0/zco0.djhtm"
+        f"?A={stock_id}&BHID={bhid}&b={branch_param}&C=1&D={start_d.strftime('%Y-%m-%d')}&E={end_d.strftime('%Y-%m-%d')}&ver=V3"
+    )
     fallback_name = ""
     try:
         resp = requests.get(url, headers=common.HEADERS, timeout=12)
@@ -302,7 +369,9 @@ def _fetch_broker_chunk(stock_id: str, bhid: str, branch_param: str, start_d: da
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def fetch_broker_daily(stock_id: str, bhid: str, branch_param: str, branch_display_code: str, start_date: date, end_date: date) -> tuple[pd.DataFrame, str]:
+def fetch_broker_daily(
+    stock_id: str, bhid: str, branch_param: str, branch_display_code: str, start_date: date, end_date: date
+) -> tuple[pd.DataFrame, str]:
     chunks, cur_end = [], end_date
     while cur_end >= start_date and len(chunks) < 5:
         cur_start = max(start_date, cur_end - timedelta(days=364))
@@ -312,7 +381,18 @@ def fetch_broker_daily(stock_id: str, bhid: str, branch_param: str, branch_displ
     bhid_clean = common.decode_fubon_code(bhid).upper()
     disp = branch_display_code.strip()
     bhid_cands = list(dict.fromkeys([bhid_clean, common.encode_fubon_code(bhid_clean)]))
-    b_cands = list(dict.fromkeys(c for c in (branch_param, common.encode_fubon_code(disp.upper()), common.encode_fubon_code(disp[:3].upper() + disp[3:].lower()) if len(disp) == 4 else "", disp.upper()) if c))
+    b_cands = list(
+        dict.fromkeys(
+            c
+            for c in (
+                branch_param,
+                common.encode_fubon_code(disp.upper()),
+                common.encode_fubon_code(disp[:3].upper() + disp[3:].lower()) if len(disp) == 4 else "",
+                disp.upper(),
+            )
+            if c
+        )
+    )
 
     all_rows, fallback_name = [], ""
     used_pair = (bhid_cands[0], b_cands[0])
@@ -336,7 +416,11 @@ def fetch_broker_daily(stock_id: str, bhid: str, branch_param: str, branch_displ
         all_rows.extend(rows)
         if len(chunks) > 1:
             time.sleep(0.12)
-    return (pd.DataFrame(all_rows).drop_duplicates(subset=["date_str"]), fallback_name) if all_rows else (pd.DataFrame(columns=["date_str", "buy", "sell", "net"]), fallback_name)
+    return (
+        (pd.DataFrame(all_rows).drop_duplicates(subset=["date_str"]), fallback_name)
+        if all_rows
+        else (pd.DataFrame(columns=["date_str", "buy", "sell", "net"]), fallback_name)
+    )
 
 
 def align_broker_to_price(price_df: pd.DataFrame, bdf: pd.DataFrame, freq: str) -> pd.DataFrame:
@@ -356,22 +440,35 @@ def align_broker_to_price(price_df: pd.DataFrame, bdf: pd.DataFrame, freq: str) 
 
 
 def render_xq_chart(stock_id: str, stock_name: str, freq_label: str, price_df: pd.DataFrame, brokers_payload: list[dict]) -> None:
-    records = [{
-        "date": r["date_str"], "wd": r["weekday"],
-        "open": round(float(r["Open"]), 2), "high": round(float(r["High"]), 2),
-        "low": round(float(r["Low"]), 2), "close": round(float(r["Close"]), 2),
-        "prevClose": None if pd.isna(r["PrevClose"]) else round(float(r["PrevClose"]), 2),
-        "change": None if pd.isna(r["Change"]) else round(float(r["Change"]), 2),
-        "changePct": None if pd.isna(r["ChangePct"]) else round(float(r["ChangePct"]), 2),
-        "vol": int(r["VolLots"]),
-        "smas": {str(p): (None if pd.isna(r[f"SMA{p}"]) else round(float(r[f"SMA{p}"]), 2)) for p, _ in SMA_CONFIG},
-        "smaDirs": {str(p): (1 if pd.isna(r[f"SMA{p}"]) else int(r[f"SMA{p}_dir"])) for p, _ in SMA_CONFIG},
-    } for _, r in price_df.iterrows()]
+    records = [
+        {
+            "date": r["date_str"],
+            "wd": r["weekday"],
+            "open": round(float(r["Open"]), 2),
+            "high": round(float(r["High"]), 2),
+            "low": round(float(r["Low"]), 2),
+            "close": round(float(r["Close"]), 2),
+            "prevClose": None if pd.isna(r["PrevClose"]) else round(float(r["PrevClose"]), 2),
+            "change": None if pd.isna(r["Change"]) else round(float(r["Change"]), 2),
+            "changePct": None if pd.isna(r["ChangePct"]) else round(float(r["ChangePct"]), 2),
+            "vol": int(r["VolLots"]),
+            "smas": {str(p): (None if pd.isna(r[f"SMA{p}"]) else round(float(r[f"SMA{p}"]), 2)) for p, _ in SMA_CONFIG},
+            "smaDirs": {str(p): (1 if pd.isna(r[f"SMA{p}"]) else int(r[f"SMA{p}_dir"])) for p, _ in SMA_CONFIG},
+        }
+        for _, r in price_df.iterrows()
+    ]
 
-    data_json = json.dumps({
-        "stockId": stock_id, "stockName": stock_name or stock_id, "freqLabel": freq_label,
-        "records": records, "smas": [{"period": str(p), "color": c} for p, c in SMA_CONFIG], "brokers": brokers_payload,
-    }, ensure_ascii=False)
+    data_json = json.dumps(
+        {
+            "stockId": stock_id,
+            "stockName": stock_name or stock_id,
+            "freqLabel": freq_label,
+            "records": records,
+            "smas": [{"period": str(p), "color": c} for p, c in SMA_CONFIG],
+            "brokers": brokers_payload,
+        },
+        ensure_ascii=False,
+    )
 
     html_code = f"""<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8"/>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
@@ -498,38 +595,72 @@ def render_broker_selector(slot_num: int, firms: list[dict], branches_by_firm: d
     firm_labels = [f"{f['display_code']} {f['name']}" for f in firms]
     def_idx = next((i for i, f in enumerate(firms) if f["display_code"] == default_firm_code), 0)
     fkey = f"slot_{slot_num}_firm_v5"
-    cur_label = st.session_state.get(fkey, firm_labels[def_idx])
-    cur_firm = firms[firm_labels.index(cur_label) if cur_label in firm_labels else def_idx]
+    if fkey not in st.session_state or st.session_state[fkey] not in firm_labels:
+        st.session_state[fkey] = firm_labels[def_idx]
+    cur_label = st.session_state[fkey]
+    cur_firm = firms[firm_labels.index(cur_label)]
     cur_cnt = len(branches_by_firm.get(cur_firm["display_code"], []))
 
-    st.markdown(f'<div class="subplot-label">副圖 {slot_num} 分點<span class="subplot-cnt">（{html_lib.escape(cur_firm["name"])}：共 {cur_cnt} 個據點）</span></div>', unsafe_allow_html=True)
-    sel_firm = st.selectbox(f"副圖{slot_num}券商", firm_labels, index=def_idx, key=fkey, label_visibility="collapsed")
+    st.markdown(
+        f'<div class="subplot-label">副圖 {slot_num} 分點'
+        f'<span class="subplot-cnt">（{html_lib.escape(cur_firm["name"])}：共 {cur_cnt} 個據點）</span></div>',
+        unsafe_allow_html=True,
+    )
+    sel_firm = st.selectbox(f"副圖{slot_num}券商", firm_labels, key=fkey, label_visibility="collapsed")
     firm_obj = firms[firm_labels.index(sel_firm)]
-    branches = branches_by_firm.get(firm_obj["display_code"], [{"display_code": firm_obj["display_code"], "param_code": common.encode_fubon_code(firm_obj["display_code"]), "name": firm_obj["name"]}])
+    branches = branches_by_firm.get(
+        firm_obj["display_code"],
+        [{"display_code": firm_obj["display_code"], "param_code": common.encode_fubon_code(firm_obj["display_code"]), "name": firm_obj["name"]}],
+    )
     b_labels = [f"{b['display_code']} {b['name']}" for b in branches]
-    sel_branch = st.selectbox(f"副圖{slot_num}分點", b_labels, index=0, key=f"slot_{slot_num}_br_v5_{firm_obj['display_code']}", label_visibility="collapsed")
+    bkey = f"slot_{slot_num}_br_v5_{firm_obj['display_code']}"
+    if bkey not in st.session_state or st.session_state[bkey] not in b_labels:
+        st.session_state[bkey] = b_labels[0]
+    sel_branch = st.selectbox(f"副圖{slot_num}分點", b_labels, key=bkey, label_visibility="collapsed")
     b_obj = branches[b_labels.index(sel_branch)]
     return {"bhid": firm_obj["bhid"], "param_code": b_obj["param_code"], "display_code": b_obj["display_code"], "name": b_obj["name"]}
 
 
 def render_chart_page() -> None:
+    # 防止切換其他功能分頁後，Streamlit 自動清除未渲染元件的 session_state 導致股票代號變空白
+    if "chart_stock_id" not in st.session_state or not str(st.session_state.get("chart_stock_id", "")).strip():
+        st.session_state["chart_stock_id"] = st.session_state.get("_persist_chart_stock_id") or "3090"
+    if "chart_freq_label" not in st.session_state or st.session_state["chart_freq_label"] not in FREQ_OPTIONS:
+        st.session_state["chart_freq_label"] = st.session_state.get("_persist_chart_freq_label", "還原日線")
+    if "chart_range_preset" not in st.session_state or st.session_state["chart_range_preset"] not in RANGE_PRESETS:
+        st.session_state["chart_range_preset"] = st.session_state.get("_persist_chart_range_preset", "近 6 個月")
+
     with st.sidebar:
         st.markdown("#### 籌碼看盤設定")
         directory = common.fetch_tw_stock_directory()
         raw_q = st.text_input("股票代號或股名", key="chart_stock_id", placeholder="輸入代號或股名（如 3090、日電貿）").strip()
+        if raw_q:
+            st.session_state["_persist_chart_stock_id"] = raw_q
+
         resolved_code, resolved_name, cands = resolve_stock_input(raw_q, directory)
         if len(cands) > 1:
             clabels = [f"{c} {n}" for c, n in cands]
             resolved_code, resolved_name = cands[clabels.index(st.selectbox("找到多筆股票，請選擇", clabels, index=0))]
         stock_id = resolved_code
         if stock_id:
-            st.markdown(f'<div class="resolved-chip">查詢標的：{html_lib.escape(f"{stock_id} {resolved_name}".strip())}</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="resolved-chip">查詢標的：{html_lib.escape(f"{stock_id} {resolved_name}".strip())}</div>',
+                unsafe_allow_html=True,
+            )
 
-        freq_choice = st.radio("主圖週期", list(FREQ_OPTIONS.keys()), key="chart_freq_label", horizontal=True, on_change=on_freq_change)
+        freq_choice = st.radio(
+            "主圖週期",
+            list(FREQ_OPTIONS.keys()),
+            key="chart_freq_label",
+            horizontal=True,
+            on_change=on_freq_change,
+        )
+        st.session_state["_persist_chart_freq_label"] = freq_choice
         freq_code, freq_title = FREQ_OPTIONS[freq_choice]
 
         today = date.today()
         preset = st.selectbox("統計區間", RANGE_PRESETS, key="chart_range_preset")
+        st.session_state["_persist_chart_range_preset"] = preset
         days_map = {"近 3 個月": 90, "近 6 個月": 180, "近 1 年": 365, "近 2 年": 730, "近 3 年": 1095, "近 5 年": 1825}
         if preset in days_map:
             start_date, end_date = today - timedelta(days=days_map[preset]), today
@@ -541,7 +672,10 @@ def render_chart_page() -> None:
         st.markdown("#### 追蹤分點設定（全券商詳細分點）")
         all_firms, branches_by_firm = load_full_broker_directory()
         total_br = sum(len(v) for v in branches_by_firm.values())
-        st.markdown(f'<div class="broker-meta">已載入全台 {len(all_firms)} 家券商、共 {total_br} 個分點據點（下拉可打字搜尋）</div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="broker-meta">已載入全台 {len(all_firms)} 家券商、共 {total_br} 個分點據點（下拉可打字搜尋）</div>',
+            unsafe_allow_html=True,
+        )
 
         b1_sel = render_broker_selector(1, all_firms, branches_by_firm, "1470")
         b2_sel = render_broker_selector(2, all_firms, branches_by_firm, "1480")
@@ -565,25 +699,43 @@ def render_chart_page() -> None:
         brokers_payload, aligned_tables = [], []
         sum_net = pd.Series(0, index=price_df.index, dtype="int64")
         for idx_b, b_sel in enumerate([b1_sel, b2_sel, b3_sel], start=1):
-            bdf, fb_name = fetch_broker_daily(stock_id, b_sel["bhid"], b_sel["param_code"], b_sel["display_code"], start_date, end_date)
+            bdf, fb_name = fetch_broker_daily(
+                stock_id, b_sel["bhid"], b_sel["param_code"], b_sel["display_code"], start_date, end_date
+            )
             stock_name = stock_name or fb_name
             merged = align_broker_to_price(price_df, bdf, freq=freq_code)
             sum_net = sum_net + merged["net"].values
-            brokers_payload.append({"name": f"{b_sel['name']} ({b_sel['display_code']})", "shortName": b_sel["name"], "code": b_sel["display_code"], "net": merged["net"].tolist(), "cum": merged["cum_net"].tolist(), "isSum": False})
+            brokers_payload.append(
+                {
+                    "name": f"{b_sel['name']} ({b_sel['display_code']})",
+                    "shortName": b_sel["name"],
+                    "code": b_sel["display_code"],
+                    "net": merged["net"].tolist(),
+                    "cum": merged["cum_net"].tolist(),
+                    "isSum": False,
+                }
+            )
             aligned_tables.append((f"副圖{idx_b}_{b_sel['name']}", merged))
             time.sleep(0.18)
 
         sum_cum = sum_net.cumsum()
-        brokers_payload.append({
-            "name": f"副圖1~3加總（{b1_sel['name']} + {b2_sel['name']} + {b3_sel['name']}）",
-            "shortName": "副圖1~3加總", "code": "SUM",
-            "net": sum_net.astype(int).tolist(), "cum": sum_cum.astype(int).tolist(), "isSum": True,
-        })
+        brokers_payload.append(
+            {
+                "name": f"副圖1~3加總（{b1_sel['name']} + {b2_sel['name']} + {b3_sel['name']}）",
+                "shortName": "副圖1~3加總",
+                "code": "SUM",
+                "net": sum_net.astype(int).tolist(),
+                "cum": sum_cum.astype(int).tolist(),
+                "isSum": True,
+            }
+        )
 
     render_xq_chart(stock_id, stock_name or resolved_name, freq_title, price_df, brokers_payload)
 
     with st.expander(f"查看{freq_title}行情與分點籌碼明細表（含副圖1~3加總，由新到舊）"):
-        table = price_df[["date_str", "Open", "High", "Low", "Close", "VolLots"]].rename(columns={"date_str": "日期", "Open": "開", "High": "高", "Low": "低", "Close": "收", "VolLots": "量(張)"})
+        table = price_df[["date_str", "Open", "High", "Low", "Close", "VolLots"]].rename(
+            columns={"date_str": "日期", "Open": "開", "High": "高", "Low": "低", "Close": "收", "VolLots": "量(張)"}
+        )
         for col in ("開", "高", "低", "收"):
             table[col] = table[col].round(2)
         for lk, mdf in aligned_tables:
@@ -593,13 +745,17 @@ def render_chart_page() -> None:
 
 
 # ================= 網站主入口（路由分發） =================
-qp_stock = st.query_params.get("stock", "").strip()
+qp_stock = str(st.query_params.get("stock", "")).strip()
 if "init_done" not in st.session_state:
+    init_stock = qp_stock if qp_stock else "3090"
     st.session_state["init_done"] = True
     st.session_state["page_mode"] = "分點籌碼看盤"
-    st.session_state["chart_stock_id"] = qp_stock if qp_stock else "3090"
+    st.session_state["chart_stock_id"] = init_stock
+    st.session_state["_persist_chart_stock_id"] = init_stock
     st.session_state["chart_freq_label"] = "還原日線"
+    st.session_state["_persist_chart_freq_label"] = "還原日線"
     st.session_state["chart_range_preset"] = "近 6 個月"
+    st.session_state["_persist_chart_range_preset"] = "近 6 個月"
 
 with st.sidebar:
     st.markdown("### 功能分頁")
