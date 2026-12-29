@@ -19,6 +19,7 @@ import app2
 import app3
 import app4
 import app5
+import app6
 import common
 
 common.apply_dark_theme()
@@ -604,7 +605,15 @@ with st.sidebar:
     st.markdown("### 功能分頁")
     page_mode = st.radio(
         "選擇功能",
-        ["分點籌碼看盤", "連買連賣選股", "依照日期籌碼", "三大法人統計", "蘭弦大盤", "第四副圖三週期選股"],
+        [
+            "分點籌碼看盤",
+            "連買連賣選股",
+            "依照日期籌碼",
+            "三大法人統計",
+            "蘭弦大盤",
+            "第四副圖三週期選股",
+            "週集保大戶看盤",
+        ],
         key="page_mode",
         label_visibility="collapsed",
     )
@@ -620,5 +629,7 @@ elif page_mode == "三大法人統計":
     app3.render_page()
 elif page_mode == "蘭弦大盤":
     app4.render_app4()
-else:
+elif page_mode == "第四副圖三週期選股":
     app5.render_page(load_full_broker_directory)
+elif page_mode == "週集保大戶看盤":
+    app6.render_page()
