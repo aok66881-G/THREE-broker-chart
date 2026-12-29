@@ -458,7 +458,7 @@ def _render_xq_tdcc_chart(
     retail_label: str,
     chg_unit: str = "週增減",
 ) -> None:
-    """XQ 暗黑五層介面：左側精簡固定查價欄（176px）＋ 點擊鎖定日期與鍵盤 ←/→ 切換。"""
+    """XQ 暗黑五層介面：左側精簡固定查價欄（176px），各區塊標題與右側副圖橫條水平切齊一直線。"""
     records = []
     for _, r in merged.iterrows():
         records.append(
@@ -559,7 +559,7 @@ def _render_xq_tdcc_chart(
   * {{ box-sizing:border-box; margin:0; padding:0; }}
   body {{ background:#000; color:#E8EAED; font-family:"Microsoft JhengHei",Consolas,monospace; overflow:hidden; user-select:none; }}
   .wrapper {{ width:100%; height:1042px; display:flex; flex-direction:column; background:#000; border:1px solid #3A3D45; outline:none; }}
-  .top-header {{ height:34px; background:#08090C; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; justify-content:space-between; font-size:14px; white-space:nowrap; overflow:hidden; }}
+  .top-header {{ height:34px; flex-shrink:0; background:#08090C; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; justify-content:space-between; font-size:14px; white-space:nowrap; overflow:hidden; }}
   .top-left {{ display:flex; align-items:center; gap:10px; overflow:hidden; }}
   .top-right {{ display:flex; align-items:center; gap:6px; flex-shrink:0; }}
   .stock-title {{ color:#FFD54F; font-weight:700; font-size:15px; }}
@@ -568,24 +568,27 @@ def _render_xq_tdcc_chart(
   .val-up {{ color:#FF4444; font-weight:700; }} .val-dn {{ color:#00E676; font-weight:700; }} .val-eq {{ color:#FFF; font-weight:700; }}
   .btn-toggle {{ background:#1E2430; color:#FFF; border:1px solid #5C667A; border-radius:3px; padding:3px 9px; font-size:12px; cursor:pointer; }}
   .btn-toggle.active-lock {{ border-color:#00E5FF; color:#00E5FF; background:#0A2229; }}
-  .sma-bar {{ height:25px; background:#000; border-bottom:1px solid #2B1A1A; padding:0 10px; display:flex; align-items:center; gap:14px; font-size:13px; font-weight:700; white-space:nowrap; overflow:hidden; }}
-  .main-body {{ display:flex; flex-direction:row; width:100%; height:980px; background:#000; }}
+  .sma-bar {{ height:25px; flex-shrink:0; background:#000; border-bottom:1px solid #2B1A1A; padding:0 10px; display:flex; align-items:center; gap:14px; font-size:13px; font-weight:700; white-space:nowrap; overflow:hidden; }}
+  .main-body {{ display:flex; flex-direction:row; width:100%; height:980px; flex-shrink:0; background:#000; }}
   .chart-area {{ position:relative; flex:1; min-width:0; height:100%; background:#000; }}
   #main-chart {{ width:100%; height:100%; cursor:crosshair; }}
-  .sub-strip {{ position:absolute; left:0; right:68px; height:24px; background:rgba(12,13,18,0.94); border-top:1px solid #7A2929; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; gap:12px; font-size:12.5px; pointer-events:none; z-index:5; white-space:nowrap; overflow:hidden; }}
-  .sub-strip.gold-strip {{ border-top:1px solid #D4A017; background:rgba(24,19,8,0.95); }}
+  .sub-strip {{ position:absolute; left:0; right:68px; height:24px; background:rgba(12,13,18,0.94); border-top:1px solid #7A2929; border-bottom:1px solid #2A2D35; padding:0 8px; display:flex; align-items:center; gap:8px; font-size:11.5px; pointer-events:none; z-index:5; white-space:nowrap; overflow:hidden; }}
+  .sub-strip.gold-strip {{ border-top:1px solid #D4A017; border-bottom:1px solid #6E5A1E; background:rgba(24,19,8,0.95); }}
   .b-tag {{ color:#B0BEC5; }} .b-stat {{ color:#D0D4DC; }}
-  .b-name {{ background:#191D26; border:1px solid #4A5162; color:#FFF; padding:1px 8px; font-weight:700; border-radius:2px; }}
+  .b-name {{ background:#191D26; border:1px solid #4A5162; color:#FFF; padding:1px 6px; font-weight:700; border-radius:2px; }}
   .b-name.gold-name {{ background:#2C230B; border:1px solid #D4A017; color:#FFD54F; }}
 
-  /* 左側精簡固定查價欄 */
-  #inquiry-panel {{ width:176px; flex-shrink:0; height:100%; background:#05070A; border-right:2px solid #4A5162; display:flex; flex-direction:column; overflow-y:auto; font-size:11.5px; }}
-  .inq-top-date {{ background:#101726; border-bottom:1px solid #3B4761; padding:4px 5px; text-align:center; font-weight:700; color:#00E5FF; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-  .inq-sec-bar {{ background:#0E238A; color:#FFFFFF; font-weight:700; text-align:center; padding:2px 4px; font-size:11.5px; border-top:1px solid #2C48C2; border-bottom:1px solid #1C2E7A; margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
-  .inq-sec-bar.gold-bar {{ background:#4A3608; color:#FFD54F; border-top:1px solid #B88A1E; border-bottom:1px solid #755810; }}
+  /* 左側精簡固定查價欄：各副圖區塊與右側橫條 1:1 水平切齊 */
+  #inquiry-panel {{ position:relative; width:176px; flex-shrink:0; height:100%; background:#05070A; border-right:2px solid #4A5162; overflow:hidden; font-size:11.5px; }}
+  .inq-blk {{ position:absolute; left:0; right:0; overflow:hidden; }}
+  .inq-top-date {{ height:24px; line-height:23px; background:#101726; border-bottom:1px solid #3B4761; padding:0 5px; text-align:center; font-weight:700; color:#00E5FF; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .inq-sma-hdr {{ height:20px; line-height:18px; background:#0E238A; color:#FFFFFF; font-weight:700; text-align:center; padding:0 4px; font-size:11px; border-top:1px solid #2C48C2; border-bottom:1px solid #1C2E7A; white-space:nowrap; overflow:hidden; }}
+  .inq-sec-bar {{ display:block; height:24px; line-height:22px; background:#0E238A; color:#FFFFFF; font-weight:700; text-align:center; padding:0 4px; font-size:11.5px; border-top:1px solid #7A2929; border-bottom:1px solid #2A2D35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  .inq-sec-bar.gold-bar {{ background:#4A3608; color:#FFD54F; border-top:1px solid #D4A017; border-bottom:1px solid #6E5A1E; }}
   .inq-sec-sub {{ color:#CBD5E1; font-weight:400; font-size:10.5px; margin-left:2px; }}
-  .inq-body {{ padding:1px 0 6px 0; }}
-  .inq-row {{ display:flex; justify-content:space-between; align-items:center; padding:1.5px 6px; border-bottom:1px solid #161A22; gap:4px; white-space:nowrap; }}
+  .inq-blk-body {{ padding-top:4px; }}
+  .inq-row-sm {{ display:flex; justify-content:space-between; align-items:center; height:19px; line-height:18px; padding:0 6px; border-bottom:1px solid #161A22; gap:4px; white-space:nowrap; }}
+  .inq-row {{ display:flex; justify-content:space-between; align-items:center; height:26px; line-height:24px; padding:0 6px; border-bottom:1px solid #161A22; gap:4px; white-space:nowrap; }}
   .inq-lbl {{ color:#CFD8DC; flex-shrink:0; }}
   .inq-val {{ color:#FFF; font-family:Consolas,monospace; font-weight:700; text-align:right; }}
 </style></head><body>
@@ -600,8 +603,11 @@ def _render_xq_tdcc_chart(
   <div class="sma-bar" id="sma-bar"></div>
   <div class="main-body">
     <div id="inquiry-panel">
-      <div class="inq-top-date" id="inq-top-date">--</div>
-      <div class="inq-body" id="inq-body"></div>
+      <div class="inq-blk" id="inq-kline" style="top:0; height:304px;"></div>
+      <div class="inq-blk" id="inq-vol" style="top:304px; height:156px;"></div>
+      <div class="inq-blk" id="inq-big" style="top:460px; height:156px;"></div>
+      <div class="inq-blk" id="inq-retail" style="top:616px; height:156px;"></div>
+      <div class="inq-blk" id="inq-total" style="top:772px; height:208px;"></div>
     </div>
     <div class="chart-area">
       <div id="main-chart"></div>
@@ -656,59 +662,75 @@ function updatePanels(idx, cursorPrice = null) {{
 
   document.getElementById("strip-0").innerHTML =
     `<span class="b-tag">副圖一</span><span class="b-name">成交量</span>` +
-    `<span class="b-stat">成交量 <span class="val-eq">${{fInt(r.vol)}}</span> 張</span>` +
+    `<span class="b-stat">量 <span class="val-eq">${{fInt(r.vol)}}</span> 張</span>` +
     `<span class="b-stat" style="color:#FFD54F;">MA5 ${{fInt(r.vma5)}}${{r.vma5!==null?arr(r.vma5Dir===1):""}}</span>` +
     `<span class="b-stat" style="color:#4FC3F7;">MA10 ${{fInt(r.vma10)}}${{r.vma10!==null?arr(r.vma10Dir===1):""}}</span>`;
 
   document.getElementById("strip-1").innerHTML =
-    `<span class="b-tag">副圖二</span><span class="b-name">大戶持股（${{P.bigLabel}}）</span>` +
+    `<span class="b-tag">副圖二</span><span class="b-name">大戶(${{P.bigLabel}})</span>` +
     `<span class="b-stat">比例 <span class="${{cClsOf(r.bpChg)}}">${{fNum(r.bp)}}%</span>${{dBadge(r.bpChg,2,"%")}}</span>` +
-    `<span class="b-stat">張數 <span class="val-eq">${{fWan(r.bl)}}</span> 張</span>` +
-    `<span class="b-stat">人數 <span class="val-eq">${{fInt(r.bn)}}</span> 人${{dBadge(r.bnChg,0,"")}}</span>` +
-    `<span class="b-tag">統計日 ${{r.tdccDate}}</span>`;
+    `<span class="b-stat">張數 <span class="val-eq">${{fWan(r.bl)}}</span></span>` +
+    `<span class="b-stat">人數 <span class="val-eq">${{fInt(r.bn)}}</span>${{dBadge(r.bnChg,0,"")}}</span>` +
+    `<span class="b-tag">${{r.tdccDate}}</span>`;
 
   document.getElementById("strip-2").innerHTML =
-    `<span class="b-tag">副圖三</span><span class="b-name">散戶持股（${{P.retailLabel}}）</span>` +
+    `<span class="b-tag">副圖三</span><span class="b-name">散戶(${{P.retailLabel}})</span>` +
     `<span class="b-stat">比例 <span class="${{cClsOf(r.rpChg)}}">${{fNum(r.rp)}}%</span>${{dBadge(r.rpChg,2,"%")}}</span>` +
-    `<span class="b-stat">張數 <span class="val-eq">${{fWan(r.rl)}}</span> 張</span>` +
-    `<span class="b-stat">人數 <span class="val-eq">${{fInt(r.rn)}}</span> 人${{dBadge(r.rnChg,0,"")}}</span>`;
+    `<span class="b-stat">張數 <span class="val-eq">${{fWan(r.rl)}}</span></span>` +
+    `<span class="b-stat">人數 <span class="val-eq">${{fInt(r.rn)}}</span>${{dBadge(r.rnChg,0,"")}}</span>`;
 
   document.getElementById("strip-3").innerHTML =
-    `<span class="b-tag">副圖四</span><span class="b-name gold-name">總持股人數（最新集保 ${{P.latestTdcc}}）</span>` +
-    `<span class="b-stat">總持股人數 <span class="${{cClsOf(r.tnChg)}}">${{fInt(r.tn)}}</span> 人${{dBadge(r.tnChg,0,"")}}</span>` +
+    `<span class="b-tag">副圖四</span><span class="b-name gold-name">總持股人數(${{P.latestTdcc}})</span>` +
+    `<span class="b-stat">總人數 <span class="${{cClsOf(r.tnChg)}}">${{fInt(r.tn)}}</span> 人${{dBadge(r.tnChg,0,"")}}</span>` +
     `<span class="b-tag">統計日 ${{r.tdccDate}}</span>`;
 
-  document.getElementById("inq-top-date").textContent = `${{r.date}}(${{r.wd}})`;
-
   const smaRows = smas.map(s =>
-    `<div class="inq-row"><span class="inq-lbl" style="color:${{s.color}}">SMA${{s.period}}</span><span class="inq-val">${{fNum(r.smas[s.period])}}${{r.smas[s.period]!==null?arr(r.smaDirs[s.period]===1):""}}</span></div>`
+    `<div class="inq-row-sm"><span class="inq-lbl" style="color:${{s.color}}">SMA${{s.period}}</span><span class="inq-val">${{fNum(r.smas[s.period])}}${{r.smas[s.period]!==null?arr(r.smaDirs[s.period]===1):""}}</span></div>`
   ).join("");
 
-  document.getElementById("inq-body").innerHTML =
-    `<div class="inq-row"><span class="inq-lbl">開</span><span class="inq-val ${{pCls(r.open,ref)}}">${{fNum(r.open)}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">高</span><span class="inq-val ${{pCls(r.high,ref)}}">${{fNum(r.high)}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">低</span><span class="inq-val ${{pCls(r.low,ref)}}">${{fNum(r.low)}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">收</span><span class="inq-val ${{pCls(r.close,ref)}}">${{fNum(r.close)}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">漲跌</span><span class="inq-val ${{cCls}}">${{r.change===null?"--":sg+fNum(r.change)}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">漲幅</span><span class="inq-val ${{cCls}}">${{r.changePct===null?"--":sg+fNum(r.changePct)+"%"}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">游標</span><span class="inq-val" style="color:#00E5FF;">${{fNum(curVal)}}</span></div>` +
-    `<div class="inq-sec-bar">均線</div>` +
-    smaRows +
+  document.getElementById("inq-kline").innerHTML =
+    `<div class="inq-top-date">${{r.date}}(${{r.wd}})</div>` +
+    `<div class="inq-row-sm"><span class="inq-lbl">開</span><span class="inq-val ${{pCls(r.open,ref)}}">${{fNum(r.open)}}</span></div>` +
+    `<div class="inq-row-sm"><span class="inq-lbl">高</span><span class="inq-val ${{pCls(r.high,ref)}}">${{fNum(r.high)}}</span></div>` +
+    `<div class="inq-row-sm"><span class="inq-lbl">低</span><span class="inq-val ${{pCls(r.low,ref)}}">${{fNum(r.low)}}</span></div>` +
+    `<div class="inq-row-sm"><span class="inq-lbl">收</span><span class="inq-val ${{pCls(r.close,ref)}}">${{fNum(r.close)}}</span></div>` +
+    `<div class="inq-row-sm"><span class="inq-lbl">漲跌</span><span class="inq-val ${{cCls}}">${{r.change===null?"--":sg+fNum(r.change)}}</span></div>` +
+    `<div class="inq-row-sm"><span class="inq-lbl">漲幅</span><span class="inq-val ${{cCls}}">${{r.changePct===null?"--":sg+fNum(r.changePct)+"%"}}</span></div>` +
+    `<div class="inq-row-sm"><span class="inq-lbl">游標</span><span class="inq-val" style="color:#00E5FF;">${{fNum(curVal)}}</span></div>` +
+    `<div class="inq-sma-hdr">均線</div>` +
+    smaRows;
+
+  document.getElementById("inq-vol").innerHTML =
     `<div class="inq-sec-bar">成交量</div>` +
-    `<div class="inq-row"><span class="inq-lbl">量</span><span class="inq-val">${{fInt(r.vol)}}張</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl" style="color:#FFD54F;">MA5</span><span class="inq-val">${{fInt(r.vma5)}}張${{r.vma5!==null?arr(r.vma5Dir===1):""}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl" style="color:#4FC3F7;">MA10</span><span class="inq-val">${{fInt(r.vma10)}}張${{r.vma10!==null?arr(r.vma10Dir===1):""}}</span></div>` +
+    `<div class="inq-blk-body">` +
+      `<div class="inq-row"><span class="inq-lbl">量</span><span class="inq-val">${{fInt(r.vol)}}張</span></div>` +
+      `<div class="inq-row"><span class="inq-lbl" style="color:#FFD54F;">MA5</span><span class="inq-val">${{fInt(r.vma5)}}張${{r.vma5!==null?arr(r.vma5Dir===1):""}}</span></div>` +
+      `<div class="inq-row"><span class="inq-lbl" style="color:#4FC3F7;">MA10</span><span class="inq-val">${{fInt(r.vma10)}}張${{r.vma10!==null?arr(r.vma10Dir===1):""}}</span></div>` +
+    `</div>`;
+
+  document.getElementById("inq-big").innerHTML =
     `<div class="inq-sec-bar">大戶<span class="inq-sec-sub">(${{P.bigLabel}})</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">統計</span><span class="inq-val" style="color:#9AA0A6;">${{r.tdccDate}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">比例</span><span class="inq-val ${{cClsOf(r.bpChg)}}">${{fNum(r.bp)}}%${{dBadge(r.bpChg,2,"%")}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">張數</span><span class="inq-val">${{fWan(r.bl)}}張</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">人數</span><span class="inq-val">${{fInt(r.bn)}}${{dBadge(r.bnChg,0,"")}}</span></div>` +
+    `<div class="inq-blk-body">` +
+      `<div class="inq-row"><span class="inq-lbl">統計</span><span class="inq-val" style="color:#9AA0A6;">${{r.tdccDate}}</span></div>` +
+      `<div class="inq-row"><span class="inq-lbl">比例</span><span class="inq-val ${{cClsOf(r.bpChg)}}">${{fNum(r.bp)}}%${{dBadge(r.bpChg,2,"%")}}</span></div>` +
+      `<div class="inq-row"><span class="inq-lbl">張數</span><span class="inq-val">${{fWan(r.bl)}}張</span></div>` +
+      `<div class="inq-row"><span class="inq-lbl">人數</span><span class="inq-val">${{fInt(r.bn)}}${{dBadge(r.bnChg,0,"")}}</span></div>` +
+    `</div>`;
+
+  document.getElementById("inq-retail").innerHTML =
     `<div class="inq-sec-bar">散戶<span class="inq-sec-sub">(${{P.retailLabel}})</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">比例</span><span class="inq-val ${{cClsOf(r.rpChg)}}">${{fNum(r.rp)}}%${{dBadge(r.rpChg,2,"%")}}</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">張數</span><span class="inq-val">${{fWan(r.rl)}}張</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">人數</span><span class="inq-val">${{fInt(r.rn)}}${{dBadge(r.rnChg,0,"")}}</span></div>` +
+    `<div class="inq-blk-body">` +
+      `<div class="inq-row"><span class="inq-lbl">比例</span><span class="inq-val ${{cClsOf(r.rpChg)}}">${{fNum(r.rp)}}%${{dBadge(r.rpChg,2,"%")}}</span></div>` +
+      `<div class="inq-row"><span class="inq-lbl">張數</span><span class="inq-val">${{fWan(r.rl)}}張</span></div>` +
+      `<div class="inq-row"><span class="inq-lbl">人數</span><span class="inq-val">${{fInt(r.rn)}}${{dBadge(r.rnChg,0,"")}}</span></div>` +
+    `</div>`;
+
+  document.getElementById("inq-total").innerHTML =
     `<div class="inq-sec-bar gold-bar">總持股人數<span class="inq-sec-sub">(${{P.latestTdcc}})</span></div>` +
-    `<div class="inq-row"><span class="inq-lbl">人數</span><span class="inq-val ${{cClsOf(r.tnChg)}}">${{fInt(r.tn)}}${{dBadge(r.tnChg,0,"")}}</span></div>`;
+    `<div class="inq-blk-body">` +
+      `<div class="inq-row"><span class="inq-lbl">統計</span><span class="inq-val" style="color:#9AA0A6;">${{r.tdccDate}}</span></div>` +
+      `<div class="inq-row"><span class="inq-lbl">人數</span><span class="inq-val ${{cClsOf(r.tnChg)}}">${{fInt(r.tn)}}${{dBadge(r.tnChg,0,"")}}</span></div>` +
+    `</div>`;
 }}
 
 const chart = echarts.init(document.getElementById("main-chart"), null, {{ renderer:"canvas" }});
@@ -916,7 +938,7 @@ const inqPanel = document.getElementById("inquiry-panel");
 const tBtn = document.getElementById("toggle-inq-btn");
 tBtn.addEventListener("click", () => {{
   const hidden = inqPanel.style.display === "none";
-  inqPanel.style.display = hidden ? "flex" : "none";
+  inqPanel.style.display = hidden ? "block" : "none";
   tBtn.textContent = hidden ? "隱藏 查價欄" : "開啟 查價欄";
   chart.resize();
 }});
