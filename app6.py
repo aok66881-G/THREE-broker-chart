@@ -458,7 +458,7 @@ def _render_xq_tdcc_chart(
     retail_label: str,
     chg_unit: str = "週增減",
 ) -> None:
-    """XQ 暗黑五層介面：左側精簡固定查價欄（176px），各區塊標題與右側副圖橫條水平切齊一直線。"""
+    """XQ 暗黑五層介面（v2-對齊）：左側精簡固定查價欄（176px），各區塊標題與右側副圖橫條水平切齊一直線。"""
     records = []
     for _, r in merged.iterrows():
         records.append(
@@ -562,6 +562,7 @@ def _render_xq_tdcc_chart(
   .top-header {{ height:34px; flex-shrink:0; background:#08090C; border-bottom:1px solid #2A2D35; padding:0 10px; display:flex; align-items:center; justify-content:space-between; font-size:14px; white-space:nowrap; overflow:hidden; }}
   .top-left {{ display:flex; align-items:center; gap:10px; overflow:hidden; }}
   .top-right {{ display:flex; align-items:center; gap:6px; flex-shrink:0; }}
+  .ver-tag {{ color:#64748B; font-size:11px; border:1px solid #334155; padding:1px 5px; border-radius:3px; }}
   .stock-title {{ color:#FFD54F; font-weight:700; font-size:15px; }}
   .tag-mode {{ color:#82B1FF; background:#132036; border:1px solid #2B4570; padding:1px 6px; border-radius:3px; font-size:12px; font-weight:700; }}
   .date-txt {{ color:#FFF; font-weight:700; }} .kv-lbl {{ color:#C5CAE9; margin-right:2px; }}
@@ -596,6 +597,7 @@ def _render_xq_tdcc_chart(
   <div class="top-header">
     <div class="top-left" id="top-info"></div>
     <div class="top-right">
+      <span class="ver-tag">v2-對齊</span>
       <button class="btn-toggle active-lock" id="toggle-lock-btn" title="點擊圖表鎖定日期，按 ← / → 鍵可微調">模式：XQ點擊鎖定</button>
       <button class="btn-toggle" id="toggle-inq-btn">隱藏 查價欄</button>
     </div>
@@ -1108,10 +1110,10 @@ def render_page(*args, **kwargs) -> None:
 
     if used_fallback:
         st.caption(
-            f"資料來源：{tdcc_source}（若需自訂 ≤ 50 / ≤ 100 張散戶或 ≥ 1000 張大戶，可於左側欄填入免費 FinMind Token）。"
+            f"資料來源：{tdcc_source} ｜ 版面：v2-水平對齊（若需自訂 ≤ 50 / ≤ 100 張散戶或 ≥ 1000 張大戶，可於左側欄填入免費 FinMind Token）。"
         )
     else:
-        st.caption(f"資料來源：{tdcc_source}。")
+        st.caption(f"資料來源：{tdcc_source} ｜ 版面：v2-水平對齊。")
 
     with st.expander(f"查看{freq_title}每週集保歷史明細表（共 {len(tdcc_df)} 週，由新到舊）"):
         tbl = tdcc_df.sort_values("tdcc_dt", ascending=False).copy()
